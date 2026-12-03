@@ -1,0 +1,549 @@
+use std::mem::{size_of, MaybeUninit};
+use std::ops::Range;
+use std::slice;
+
+use crate::application::evaluate_signals::{
+    evaluate_candle_turtle_signals, evaluate_futures_signals, evaluate_signals,
+    evaluate_turtle_signals, InvalidCandle,
+};
+use crate::domain::{
+    candle_turtle::{CandleTurtleSignal, ConfirmationMode},
+    futures_strategy::{FuturesSignal, Side},
+    market::{Candle, InvalidOhlcv},
+    strategy::TradeSignal,
+    turtle::{TurtlePeriods, TurtleSignal},
+};
+
+// ABI 的字段顺序、类型和布局与 Freqtrade 适配器的 ctypes 声明同步，由版本号标识。
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct FfiCandle {
+    open: f64,
+    high: f64,
+    low: f64,
+    close: f64,
+    volume: f64,
+}
+
+impl TryFrom<FfiCandle> for Candle {
+    type Error = InvalidOhlcv;
+
+    fn try_from(candle: FfiCandle) -> Result<Self, Self::Error> {
+        Self::new(
+            candle.open,
+            candle.high,
+            candle.low,
+            candle.close,
+            candle.volume,
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+struct FfiSignal {
+    enter: u8,
+    exit: u8,
+}
+
+impl From<TradeSignal> for FfiSignal {
+    fn from(signal: TradeSignal) -> Self {
+        match signal {
+            TradeSignal::Hold => Self { enter: 0, exit: 0 },
+            TradeSignal::EnterLong => Self { enter: 1, exit: 0 },
+            TradeSignal::ExitLong => Self { enter: 0, exit: 1 },
+        }
+    }
+}
+
+// 追加独立合约接口。现货结构与已发布的 ABI 版本保持兼容。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+struct FfiFuturesSignal {
+    enter_long: u8,
+    exit_long: u8,
+    enter_short: u8,
+    exit_short: u8,
+}
+
+impl From<FuturesSignal> for FfiFuturesSignal {
+    fn from(signal: FuturesSignal) -> Self {
+        Self {
+            enter_long: u8::from(signal.entry == Some(Side::Long)),
+            exit_long: u8::from(signal.exit == Some(Side::Long)),
+            enter_short: u8::from(signal.entry == Some(Side::Short)),
+            exit_short: u8::from(signal.exit == Some(Side::Short)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
+struct FfiTurtleSignal {
+    enter_long: u8,
+    exit_long: u8,
+    enter_short: u8,
+    exit_short: u8,
+    atr: f64,
+}
+
+impl From<TurtleSignal> for FfiTurtleSignal {
+    fn from(signal: TurtleSignal) -> Self {
+        let FfiFuturesSignal {
+            enter_long,
+            exit_long,
+            enter_short,
+            exit_short,
+        } = signal.direction.into();
+        Self {
+            enter_long,
+            exit_long,
+            enter_short,
+            exit_short,
+            atr: signal.atr.unwrap_or_default(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
+struct FfiCandleTurtleSignal {
+    enter_long: u8,
+    exit_long: u8,
+    enter_short: u8,
+    exit_short: u8,
+    strong_long: u8,
+    strong_short: u8,
+    atr: f64,
+}
+
+impl From<CandleTurtleSignal> for FfiCandleTurtleSignal {
+    fn from(signal: CandleTurtleSignal) -> Self {
+        let FfiFuturesSignal {
+            enter_long,
+            exit_long,
+            enter_short,
+            exit_short,
+        } = signal.direction.into();
+        Self {
+            enter_long,
+            exit_long,
+            enter_short,
+            exit_short,
+            strong_long: u8::from(signal.strong_entry == Some(Side::Long)),
+            strong_short: u8::from(signal.strong_entry == Some(Side::Short)),
+            atr: signal.atr.unwrap_or_default(),
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn rust_quant_abi_version() -> u32 {
+    1
+}
+
+// 计算缓冲区的字节地址范围，用于排除超长切片和输入输出重叠。
+fn memory_range<T>(pointer: *const T, len: usize) -> Option<Range<usize>> {
+    if pointer.is_null() || !pointer.is_aligned() {
+        return None;
+    }
+    let bytes = len.checked_mul(size_of::<T>())?;
+    if bytes > isize::MAX as usize {
+        return None;
+    }
+    let start = pointer as usize;
+    Some(start..start.checked_add(bytes)?)
+}
+
+/// 按输入顺序为每根 K 线写一条信号。成功返回 `0`，缓冲区参数错误返回 `1`，
+/// K 线校验失败返回 `2`。整批校验通过后才写入输出。空批次允许传空指针。
+///
+/// # Safety
+///
+/// 非空批次中，每个指针通过检查后，所覆盖的 `len` 个连续元素必须位于单个有效的内存分配内。
+/// 输入必须已初始化，调用期间保持只读。调用方必须保证输出独占可写，可以传入未初始化的输出内存。
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_quant_signals(
+    candles: *const FfiCandle,
+    len: usize,
+    output: *mut FfiSignal,
+) -> i32 {
+    unsafe {
+        write_signal_batch(candles, len, output, |bars| {
+            evaluate_signals(bars.iter().copied().map(Candle::try_from))
+        })
+    }
+}
+
+/// 为永续合约逐根写入多空信号。返回码和整批校验语义与现货入口一致。
+///
+/// # Safety
+///
+/// 指针有效性、初始化和独占约定与 `rust_quant_signals` 相同。输出结构为 4 个 `u8`。
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_quant_futures_signals(
+    candles: *const FfiCandle,
+    len: usize,
+    output: *mut FfiFuturesSignal,
+) -> i32 {
+    unsafe {
+        write_signal_batch(candles, len, output, |bars| {
+            evaluate_futures_signals(bars.iter().copied().map(Candle::try_from))
+        })
+    }
+}
+
+/// 输出海龟通道信号和 Wilder ATR。ATR 预热时以 `0.0` 表示。无效通道周期返回 `3`，
+/// 缓冲区与 K 线的返回码由现货入口约定。
+///
+/// # Safety
+///
+/// 指针约定与 `rust_quant_signals` 相同。输出使用 C 布局，四个方向字节后按 C ABI 对齐 `f64` ATR。
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_quant_turtle_signals(
+    candles: *const FfiCandle,
+    len: usize,
+    entry_period: usize,
+    exit_period: usize,
+    output: *mut FfiTurtleSignal,
+) -> i32 {
+    let Some(periods) = TurtlePeriods::new(entry_period, exit_period) else {
+        return 3;
+    };
+    unsafe {
+        write_signal_batch(candles, len, output, |bars| {
+            evaluate_turtle_signals(bars.iter().copied().map(Candle::try_from), periods)
+        })
+    }
+}
+
+/// 在海龟信号上附加日式 K 线确认。模式 `0`、`1`、`2` 分别为原始海龟、
+/// 形态确认和仅强突破。无效模式返回 `4`，其余返回码沿用海龟入口。
+///
+/// # Safety
+///
+/// 指针约定与 `rust_quant_signals` 相同。输出使用 C 布局，六个方向字节后对齐 `f64` ATR。
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_quant_candle_turtle_signals(
+    candles: *const FfiCandle,
+    len: usize,
+    entry_period: usize,
+    exit_period: usize,
+    confirmation_mode: u8,
+    output: *mut FfiCandleTurtleSignal,
+) -> i32 {
+    let Some(periods) = TurtlePeriods::new(entry_period, exit_period) else {
+        return 3;
+    };
+    let mode = match confirmation_mode {
+        0 => ConfirmationMode::TurtleOnly,
+        1 => ConfirmationMode::Candlestick,
+        2 => ConfirmationMode::StrongOnly,
+        _ => return 4,
+    };
+    unsafe {
+        write_signal_batch(candles, len, output, |bars| {
+            evaluate_candle_turtle_signals(
+                bars.iter().copied().map(Candle::try_from),
+                periods,
+                mode,
+            )
+        })
+    }
+}
+
+/// 调用方保证指针有效。本函数集中校验可从地址和长度判断的约束。
+unsafe fn write_signal_batch<Signal, Output: From<Signal>>(
+    candles: *const FfiCandle,
+    len: usize,
+    output: *mut Output,
+    evaluate: impl FnOnce(&[FfiCandle]) -> Result<Vec<Signal>, InvalidCandle>,
+) -> i32 {
+    if len == 0 {
+        return 0;
+    }
+    let (Some(input_range), Some(output_range)) =
+        (memory_range(candles, len), memory_range(output, len))
+    else {
+        return 1;
+    };
+    if input_range.start < output_range.end && output_range.start < input_range.end {
+        return 1;
+    }
+    // 地址检查已处理空指针、对齐、长度和重叠，内存有效性由调用方保证。
+    let candles = unsafe { slice::from_raw_parts(candles, len) };
+    let Ok(signals) = evaluate(candles) else {
+        return 2;
+    };
+    // `MaybeUninit` 允许为尚未初始化的输出槽创建切片。
+    let output = unsafe { slice::from_raw_parts_mut(output.cast::<MaybeUninit<Output>>(), len) };
+    for (slot, signal) in output.iter_mut().zip(signals) {
+        slot.write(signal.into());
+    }
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::evaluate_signals::InvalidCandle;
+    use crate::domain::strategy::WARMUP_CANDLES;
+    use std::ptr::{null, null_mut};
+
+    const FLAT: FfiCandle = FfiCandle {
+        open: 100.0,
+        high: 100.5,
+        low: 99.5,
+        close: 100.0,
+        volume: 100.0,
+    };
+
+    #[test]
+    fn ffi_validates_the_whole_batch_before_writing() {
+        let candles = [
+            FLAT,
+            FfiCandle {
+                low: f64::NAN,
+                ..FLAT
+            },
+        ];
+        let sentinel = FfiSignal { enter: 7, exit: 7 };
+        let mut output = [sentinel; 2];
+        assert_eq!(
+            evaluate_signals(candles.into_iter().map(Candle::try_from)),
+            Err(InvalidCandle { index: 1 })
+        );
+        assert_eq!(
+            unsafe { rust_quant_signals(candles.as_ptr(), candles.len(), output.as_mut_ptr()) },
+            2
+        );
+        assert_eq!(output, [sentinel; 2]);
+    }
+
+    #[test]
+    fn ffi_writes_signals_to_uninitialized_output() {
+        let mut candles = vec![FLAT; WARMUP_CANDLES - 1];
+        candles.push(FfiCandle {
+            high: 103.5,
+            close: 103.0,
+            volume: 115.0,
+            ..FLAT
+        });
+        candles.push(FfiCandle {
+            open: 103.0,
+            high: 103.5,
+            low: 98.5,
+            close: 99.0,
+            volume: 125.0,
+        });
+        let mut output = vec![MaybeUninit::<FfiSignal>::uninit(); candles.len()];
+        assert_eq!(
+            unsafe {
+                rust_quant_signals(candles.as_ptr(), candles.len(), output.as_mut_ptr().cast())
+            },
+            0
+        );
+        let signals: Vec<_> = output
+            .into_iter()
+            .map(|signal| unsafe { signal.assume_init() })
+            .collect();
+        assert!(signals[..WARMUP_CANDLES - 1]
+            .iter()
+            .all(|signal| *signal == FfiSignal { enter: 0, exit: 0 }));
+        assert_eq!(signals[WARMUP_CANDLES - 1], FfiSignal { enter: 1, exit: 0 });
+        assert_eq!(signals[WARMUP_CANDLES], FfiSignal { enter: 0, exit: 1 });
+    }
+
+    #[test]
+    fn ffi_handles_empty_and_rejects_malformed_buffers() {
+        let mut candle = FLAT;
+        assert_eq!(rust_quant_abi_version(), 1);
+        assert_eq!(unsafe { rust_quant_signals(null(), 0, null_mut()) }, 0);
+        assert_eq!(unsafe { rust_quant_signals(&candle, 1, null_mut()) }, 1);
+        let address: *mut FfiCandle = &mut candle;
+        assert_eq!(
+            unsafe { rust_quant_signals(address, 1, address.cast::<FfiSignal>()) },
+            1
+        );
+    }
+
+    #[test]
+    fn futures_ffi_preserves_both_directions_and_rejects_invalid_batch_atomically() {
+        use crate::domain::futures_strategy::{reclaim_fixture, WARMUP_CANDLES};
+
+        let long = reclaim_fixture(Side::Long);
+        let long_segment_len = long.len();
+        let mut candles: Vec<_> = long
+            .into_iter()
+            .chain(reclaim_fixture(Side::Short))
+            .map(|candle| FfiCandle {
+                open: candle.open(),
+                high: candle.high(),
+                low: candle.low(),
+                close: candle.close(),
+                volume: candle.volume(),
+            })
+            .collect();
+        let mut output = vec![FfiFuturesSignal::default(); candles.len()];
+        assert_eq!(size_of::<FfiFuturesSignal>(), 4);
+        assert_eq!(
+            unsafe {
+                rust_quant_futures_signals(candles.as_ptr(), candles.len(), output.as_mut_ptr())
+            },
+            0
+        );
+        let first_reclaim = WARMUP_CANDLES - 1;
+        assert_eq!(
+            output[first_reclaim],
+            FfiFuturesSignal {
+                enter_long: 1,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            output[first_reclaim + 2],
+            FfiFuturesSignal {
+                exit_long: 1,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            output[long_segment_len + first_reclaim],
+            FfiFuturesSignal {
+                enter_short: 1,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            output[long_segment_len + first_reclaim + 2],
+            FfiFuturesSignal {
+                exit_short: 1,
+                ..Default::default()
+            }
+        );
+
+        let unchanged = output.clone();
+        candles.last_mut().unwrap().close = f64::NAN;
+        assert_eq!(
+            unsafe {
+                rust_quant_futures_signals(candles.as_ptr(), candles.len(), output.as_mut_ptr())
+            },
+            2
+        );
+        assert_eq!(output, unchanged);
+    }
+
+    #[test]
+    fn turtle_ffi_reports_atr_direction_and_status() {
+        let mut candles = vec![FLAT; 21];
+        candles.push(FfiCandle {
+            high: 104.0,
+            close: 103.0,
+            ..FLAT
+        });
+        candles.push(FfiCandle {
+            low: 96.0,
+            close: 97.0,
+            ..FLAT
+        });
+        let mut output = vec![FfiTurtleSignal::default(); candles.len()];
+        let len = candles.len();
+        assert_eq!(
+            unsafe {
+                rust_quant_turtle_signals(candles.as_ptr(), len, 20, 10, output.as_mut_ptr())
+            },
+            0
+        );
+        assert_eq!(output[19].atr, 0.0);
+        assert_eq!(output[20].atr, 1.0);
+        assert_eq!(output[21].enter_long, 1);
+        assert_eq!(output[21].exit_short, 1);
+        assert!((output[21].atr - 1.175).abs() < 1e-12);
+        assert_eq!(output[22].enter_short, 1);
+        assert_eq!(output[22].exit_long, 1);
+
+        let unchanged = output.clone();
+        assert_eq!(
+            unsafe {
+                rust_quant_turtle_signals(candles.as_ptr(), len, 10, 20, output.as_mut_ptr())
+            },
+            3
+        );
+        assert_eq!(output, unchanged);
+        candles.last_mut().unwrap().volume = -1.0;
+        assert_eq!(
+            unsafe {
+                rust_quant_turtle_signals(candles.as_ptr(), len, 20, 10, output.as_mut_ptr())
+            },
+            2
+        );
+        assert_eq!(output, unchanged);
+    }
+
+    #[test]
+    fn candle_turtle_ffi_extends_the_old_layout_with_strong_directions() {
+        let mut candles = vec![FLAT; 160];
+        candles.push(FfiCandle {
+            high: 104.1,
+            low: 99.9,
+            close: 104.0,
+            ..FLAT
+        });
+        candles.push(FfiCandle {
+            open: 102.0,
+            high: 102.1,
+            low: 95.9,
+            close: 96.0,
+            ..FLAT
+        });
+        let len = candles.len();
+        let mut previous = vec![FfiTurtleSignal::default(); len];
+        let mut output = vec![FfiCandleTurtleSignal::default(); len];
+        assert_eq!(std::mem::offset_of!(FfiCandleTurtleSignal, atr), 8);
+        assert_eq!(
+            unsafe {
+                rust_quant_turtle_signals(candles.as_ptr(), len, 20, 10, previous.as_mut_ptr())
+            },
+            0
+        );
+        for mode in 0..=2 {
+            assert_eq!(
+                unsafe {
+                    rust_quant_candle_turtle_signals(
+                        candles.as_ptr(),
+                        len,
+                        20,
+                        10,
+                        mode,
+                        output.as_mut_ptr(),
+                    )
+                },
+                0
+            );
+            assert_eq!(output[160].strong_long, 1);
+            assert_eq!(output[161].strong_short, 1);
+            for (old, new) in previous.iter().zip(&output) {
+                assert_eq!(old.enter_long, new.enter_long);
+                assert_eq!(old.exit_long, new.exit_long);
+                assert_eq!(old.enter_short, new.enter_short);
+                assert_eq!(old.exit_short, new.exit_short);
+                assert_eq!(old.atr, new.atr);
+            }
+        }
+        let unchanged = output.clone();
+        assert_eq!(
+            unsafe {
+                rust_quant_candle_turtle_signals(
+                    candles.as_ptr(),
+                    len,
+                    20,
+                    10,
+                    3,
+                    output.as_mut_ptr(),
+                )
+            },
+            4
+        );
+        assert_eq!(output, unchanged);
+    }
+}

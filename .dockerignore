@@ -1,0 +1,9 @@
+**
+!Cargo.toml
+!Cargo.lock
+!src/
+!src/**
+!scripts/
+!scripts/run_validation.py
+!scripts/run_futures_validation.py
+!scripts/import_gate_candles.py

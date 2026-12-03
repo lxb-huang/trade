@@ -1,0 +1,11 @@
+/target/
+/.cargo-cache/
+/.venv/
+/user_data/data/
+/user_data/validation/
+/user_data/backtest_results/
+/user_data/logs/
+/user_data/*.sqlite*
+__pycache__/
+/.idea/
+/scratch/

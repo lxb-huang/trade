@@ -1,0 +1,47 @@
+{
+  "$schema": "https://schema.freqtrade.io/schema.json",
+  "strategy": "RustCandleTurtlePortfolio",
+  "timeframe": "4h",
+  "trading_mode": "futures",
+  "margin_mode": "isolated",
+  "dry_run": true,
+  "dry_run_wallet": 1000,
+  "stake_currency": "USDT",
+  "stake_amount": 150,
+  "max_open_trades": 3,
+  "candle_turtle": {
+    "channel_entry_period": 330,
+    "channel_exit_period": 120,
+    "confirmation_mode": 1,
+    "portfolio_cap": 3,
+    "margin_fraction": 0.15,
+    "research_leverage": 8
+  },
+  "tradable_balance_ratio": 0.99,
+  "liquidation_buffer": 0.1,
+  "fee": 0.00075,
+  "dataformat_ohlcv": "feather",
+  "db_url": "sqlite:///user_data/trades-candle-turtle-dryrun.sqlite",
+  "initial_state": "running",
+  "force_entry_enable": false,
+  "cancel_open_orders_on_exit": true,
+  "unfilledtimeout": {"entry": 1, "exit": 1, "unit": "minutes"},
+  "entry_pricing": {"price_side": "other", "use_order_book": true, "order_book_top": 1},
+  "exit_pricing": {"price_side": "other", "use_order_book": true, "order_book_top": 1},
+  "exchange": {
+    "name": "gate",
+    "api_key": "",
+    "secret": "",
+    "ccxt_config": {
+      "timeout": 120000,
+      "has": {"fetchCurrencies": false},
+      "options": {
+        "fetchMarkets": {"types": ["swap"]},
+        "swap": {"fetchMarkets": {"settlementCurrencies": ["usdt"]}}
+      }
+    },
+    "pair_whitelist": ["BTC/USDT:USDT", "ETH/USDT:USDT", "SOL/USDT:USDT"],
+    "pair_blacklist": []
+  },
+  "pairlists": [{"method": "StaticPairList"}]
+}
