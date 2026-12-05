@@ -5,7 +5,10 @@ from __future__ import annotations
 import os
 import pathlib
 import re
+import shutil
+import signal
 import subprocess
+import sys
 import time
 from typing import Any
 
@@ -15,11 +18,21 @@ except ImportError:
     psutil = None  # type: ignore[assignment]
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-PYTHON_EXE = ROOT / ".venv" / "Scripts" / "python.exe"
+
+
+def _resolve_python_exe() -> pathlib.Path:
+    for candidate in (ROOT / ".venv" / "bin" / "python", ROOT / ".venv" / "Scripts" / "python.exe"):
+        if candidate.exists():
+            return candidate
+    return pathlib.Path(sys.executable)
+
+
+PYTHON_EXE = _resolve_python_exe()
 BOT_LOG = ROOT / "user_data" / "logs" / "turtle-p5-dryrun.log"
 MONITOR_LOG = ROOT / "user_data" / "logs" / "turtle-p5-monitor.log"
 BOT_CONFIG = ROOT / "user_data" / "config.turtle-p5.json"
 MONITOR_SCRIPT = ROOT / "scripts" / "monitor_turtle_p5.py"
+SYSTEMD_UNITS = {"bot": "p5-bot.service", "monitor": "p5-monitor.service"}
 
 _services_cache: dict[str, Any] | None = None
 _services_cache_ts: float = 0.0
@@ -52,16 +65,42 @@ def _find_pids(pattern: str) -> list[int]:
     fast = _find_pids_psutil({"target": pattern})
     if fast is not None:
         return fast["target"]
-    cmd = (
-        f"Get-CimInstance Win32_Process | "
-        f"Where-Object {{ $_.CommandLine -match '{pattern}' -and $_.Name -match 'python' }} | "
-        f"Select-Object -ExpandProperty ProcessId"
-    )
-    res = subprocess.run(
-        ["powershell", "-NoProfile", "-Command", cmd],
-        capture_output=True, text=True, timeout=12,
-    )
-    return sorted({int(line.strip()) for line in res.stdout.splitlines() if line.strip().isdigit()})
+    if os.name == "nt":
+        cmd = (
+            f"Get-CimInstance Win32_Process | "
+            f"Where-Object {{ $_.CommandLine -match '{pattern}' -and $_.Name -match 'python' }} | "
+            f"Select-Object -ExpandProperty ProcessId"
+        )
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", cmd],
+            capture_output=True, text=True, timeout=12,
+        )
+        return sorted({int(line.strip()) for line in res.stdout.splitlines() if line.strip().isdigit()})
+    if shutil.which("pgrep"):
+        res = subprocess.run(["pgrep", "-f", pattern], capture_output=True, text=True, timeout=10)
+        return sorted({int(line.strip()) for line in res.stdout.splitlines() if line.strip().isdigit()})
+    return []
+
+
+def _systemd_unit_if_managed(target: str) -> str | None:
+    if os.name == "nt" or not shutil.which("systemctl"):
+        return None
+    unit = SYSTEMD_UNITS.get(target)
+    if unit and pathlib.Path("/etc/systemd/system", unit).exists():
+        return unit
+    return None
+
+
+def _run_systemctl(action: str, unit: str) -> dict[str, Any]:
+    cmd = ["systemctl", action, unit] if os.geteuid() == 0 else ["sudo", "-n", "systemctl", action, unit]
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+    return {
+        "mode": "systemd",
+        "unit": unit,
+        "action": action,
+        "ok": res.returncode == 0,
+        "stderr": res.stderr.strip(),
+    }
 
 
 def _bot_log_summary() -> dict[str, Any]:
@@ -133,10 +172,22 @@ def get_cached_services_status(max_age_sec: float = 10.0) -> dict[str, Any]:
 
 def stop_service(target: str) -> dict[str, Any]:
     pattern = r"config\.turtle-p5\.json" if target == "bot" else r"monitor_turtle_p5\.py"
+    unit = _systemd_unit_if_managed(target)
+    if unit:
+        res = _run_systemctl("stop", unit)
+        time.sleep(1.0)
+        return {"target": target, **res, "remaining_pids": _find_pids(pattern)}
+
     pids = _find_pids(pattern)
     killed = []
     for pid in pids:
-        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, text=True, timeout=10)
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, text=True, timeout=10)
+        else:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
         killed.append(pid)
     time.sleep(1.0)
     return {"target": target, "killed_pids": killed, "remaining_pids": _find_pids(pattern)}
@@ -144,6 +195,12 @@ def stop_service(target: str) -> dict[str, Any]:
 
 def start_service(target: str, routine_minutes: int = 30, check_seconds: int = 60) -> dict[str, Any]:
     pattern = r"config\.turtle-p5\.json" if target == "bot" else r"monitor_turtle_p5\.py"
+    unit = _systemd_unit_if_managed(target)
+    if unit:
+        res = _run_systemctl("start", unit)
+        time.sleep(1.5)
+        return {"target": target, **res, "pids": _find_pids(pattern)}
+
     existing = _find_pids(pattern)
     if existing:
         return {"target": target, "status": "already_running", "pids": existing}
@@ -165,20 +222,32 @@ def start_service(target: str, routine_minutes: int = 30, check_seconds: int = 6
     else:
         raise ValueError(f"Unknown service target: {target}")
 
-    creation_flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
-    proc = subprocess.Popen(
-        args,
-        cwd=str(ROOT),
-        env=env,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        creationflags=creation_flags,
-    )
+    popen_kwargs: dict[str, Any] = {
+        "cwd": str(ROOT),
+        "env": env,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = (
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | getattr(subprocess, "DETACHED_PROCESS", 0)
+        )
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    proc = subprocess.Popen(args, **popen_kwargs)
     time.sleep(1.5)
     return {"target": target, "status": "started", "spawned_pid": proc.pid, "pids": _find_pids(pattern)}
 
 
 def restart_service(target: str, routine_minutes: int = 30, check_seconds: int = 60) -> dict[str, Any]:
+    pattern = r"config\.turtle-p5\.json" if target == "bot" else r"monitor_turtle_p5\.py"
+    unit = _systemd_unit_if_managed(target)
+    if unit:
+        res = _run_systemctl("restart", unit)
+        time.sleep(1.5)
+        return {"target": target, **res, "pids": _find_pids(pattern)}
     stop_res = stop_service(target)
     start_res = start_service(target, routine_minutes=routine_minutes, check_seconds=check_seconds)
     return {"stopped": stop_res, "started": start_res}

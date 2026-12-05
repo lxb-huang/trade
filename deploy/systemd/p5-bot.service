@@ -1,0 +1,20 @@
+[Unit]
+Description=P5 Turtle Portfolio Freqtrade Dry-Run Engine
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/trade
+Environment=PYTHONUTF8=1
+Environment=PYTHONUNBUFFERED=1
+ExecStartPre=/usr/bin/mkdir -p /opt/trade/user_data/logs
+ExecStart=/opt/trade/.venv/bin/python -m freqtrade trade -c /opt/trade/user_data/config.turtle-p5.json --logfile /opt/trade/user_data/logs/turtle-p5-dryrun.log
+Restart=always
+RestartSec=10
+TimeoutStopSec=30
+KillSignal=SIGTERM
+
+[Install]
+WantedBy=multi-user.target

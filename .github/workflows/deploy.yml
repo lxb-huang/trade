@@ -1,0 +1,261 @@
+name: CI Build & Auto Deploy P5 Quant
+
+on:
+  push:
+    branches:
+      - feat_p5
+      - main
+  workflow_dispatch:
+    inputs:
+      force_restart_all:
+        description: "强制重启全部 3 个服务（bot / monitor / dashboard）"
+        required: false
+        default: "false"
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  ci-build:
+    name: Test & Build Linux Artifacts (Ubuntu 24.04)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+
+      - name: Run Rust unit tests & build librust_quant.so
+        run: |
+          cargo test --locked
+          cargo build --release --locked
+          ls -lh target/release/librust_quant.so
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build Vue 3 dashboard frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+          ls -lh dist/index.html dist/assets/
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install Python test runtime & run all unit tests
+        run: |
+          python -m pip install --upgrade pip wheel
+          python -m pip install --prefer-binary "freqtrade>=2026.1,<2027.0"
+          python -B -m unittest discover -s tests -v
+
+      - name: Package Linux build artifacts
+        run: |
+          tar -czf /tmp/p5-build-artifacts.tar.gz target/release/librust_quant.so frontend/dist
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: p5-build-artifacts
+          path: /tmp/p5-build-artifacts.tar.gz
+          retention-days: 7
+
+  deploy:
+    name: Deploy to Cloud Server
+    needs: ci-build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check deploy secrets configured
+        id: check
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+        run: |
+          if [ -z "$DEPLOY_HOST" ] || [ -z "$DEPLOY_SSH_KEY" ]; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::尚未配置 DEPLOY_HOST / DEPLOY_SSH_KEY Secrets，跳过远端部署，仅完成 CI 构建与测试。"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout repository
+        if: steps.check.outputs.ready == 'true'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Download build artifacts
+        if: steps.check.outputs.ready == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: p5-build-artifacts
+          path: /tmp
+
+      - name: Extract compiled Linux binary and frontend dist
+        if: steps.check.outputs.ready == 'true'
+        run: |
+          tar -xzf /tmp/p5-build-artifacts.tar.gz -C .
+          ls -lh target/release/librust_quant.so frontend/dist/index.html
+
+      - name: Determine changed services for minimal-disruption restart
+        if: steps.check.outputs.ready == 'true'
+        id: diff
+        run: |
+          FORCE="${{ github.event.inputs.force_restart_all || 'false' }}"
+          if [ "$FORCE" = "true" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "restart_bot=true" >> "$GITHUB_OUTPUT"
+            echo "restart_monitor=true" >> "$GITHUB_OUTPUT"
+            echo "restart_dashboard=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          CHANGED=$(git diff --name-only HEAD~1 HEAD 2>/dev/null || echo "ALL")
+          echo "Changed files:"
+          echo "$CHANGED"
+          if echo "$CHANGED" | grep -qE '^(ALL|src/|Cargo\.|user_data/strategies/|user_data/config\.turtle-p5\.json|deploy/systemd/p5-bot\.service)'; then
+            echo "restart_bot=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "restart_bot=false" >> "$GITHUB_OUTPUT"
+          fi
+          if echo "$CHANGED" | grep -qE '^(ALL|scripts/monitor_turtle_p5\.py|src/|Cargo\.|deploy/systemd/p5-monitor\.service)'; then
+            echo "restart_monitor=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "restart_monitor=false" >> "$GITHUB_OUTPUT"
+          fi
+          if echo "$CHANGED" | grep -qE '^(ALL|web/|frontend/|scripts/run_dashboard\.py|deploy/systemd/p5-dashboard\.service)'; then
+            echo "restart_dashboard=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "restart_dashboard=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Configure SSH key
+        if: steps.check.outputs.ready == 'true'
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT || '22' }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -p "$DEPLOY_PORT" -H "$DEPLOY_HOST" >> ~/.ssh/known_hosts 2>/dev/null || true
+
+      - name: Sync repository & built artifacts to /opt/trade
+        if: steps.check.outputs.ready == 'true'
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER || 'root' }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT || '22' }}
+        run: |
+          SSH_CMD="ssh -i ~/.ssh/deploy_key -p ${DEPLOY_PORT} -o StrictHostKeyChecking=no"
+          $SSH_CMD "${DEPLOY_USER}@${DEPLOY_HOST}" "mkdir -p /opt/trade/target/release /opt/trade/frontend/dist /opt/trade/user_data/logs"
+
+          # 同步源码与配置（绝不覆盖服务器本地密钥、交易 SQLite 数据库、日志与虚拟环境）
+          rsync -az --delete \
+            -e "$SSH_CMD" \
+            --exclude='.git/' \
+            --exclude='.venv/' \
+            --exclude='.cargo-cache/' \
+            --exclude='target/' \
+            --exclude='frontend/node_modules/' \
+            --exclude='frontend/dist/' \
+            --exclude='__pycache__/' \
+            --exclude='user_data/.smtp-monitor.env' \
+            --exclude='user_data/.dashboard-auth.json' \
+            --exclude='user_data/.dashboard-audit.jsonl' \
+            --exclude='user_data/.p5-monitor-state.json' \
+            --exclude='user_data/*.sqlite*' \
+            --exclude='user_data/logs/' \
+            --exclude='user_data/data/' \
+            --exclude='user_data/backtest_results/' \
+            ./ "${DEPLOY_USER}@${DEPLOY_HOST}:/opt/trade/"
+
+          # 原子同步预编译的 Linux Rust 动态库与前端静态包
+          rsync -az -e "$SSH_CMD" \
+            target/release/librust_quant.so \
+            "${DEPLOY_USER}@${DEPLOY_HOST}:/opt/trade/target/release/librust_quant.so.new"
+          $SSH_CMD "${DEPLOY_USER}@${DEPLOY_HOST}" \
+            "mv -f /opt/trade/target/release/librust_quant.so.new /opt/trade/target/release/librust_quant.so"
+
+          rsync -az --delete -e "$SSH_CMD" \
+            frontend/dist/ \
+            "${DEPLOY_USER}@${DEPLOY_HOST}:/opt/trade/frontend/dist/"
+
+      - name: Reload systemd, smart-restart services, and verify health
+        if: steps.check.outputs.ready == 'true'
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER || 'root' }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT || '22' }}
+          RESTART_BOT: ${{ steps.diff.outputs.restart_bot }}
+          RESTART_MONITOR: ${{ steps.diff.outputs.restart_monitor }}
+          RESTART_DASHBOARD: ${{ steps.diff.outputs.restart_dashboard }}
+        run: |
+          ssh -i ~/.ssh/deploy_key -p "${DEPLOY_PORT}" -o StrictHostKeyChecking=no "${DEPLOY_USER}@${DEPLOY_HOST}" \
+            "RESTART_BOT=${RESTART_BOT} RESTART_MONITOR=${RESTART_MONITOR} RESTART_DASHBOARD=${RESTART_DASHBOARD} bash -s" <<'EOF'
+          set -euo pipefail
+          cp -f /opt/trade/deploy/systemd/p5-bot.service /etc/systemd/system/
+          cp -f /opt/trade/deploy/systemd/p5-monitor.service /etc/systemd/system/
+          cp -f /opt/trade/deploy/systemd/p5-dashboard.service /etc/systemd/system/
+          systemctl daemon-reload
+          systemctl enable p5-bot.service p5-monitor.service p5-dashboard.service
+
+          if [ "${RESTART_BOT}" = "true" ] || ! systemctl is-active --quiet p5-bot.service; then
+            echo "[deploy] Restarting p5-bot.service..."
+            systemctl restart p5-bot.service
+          else
+            echo "[deploy] p5-bot.service unchanged & active, keeping running without interruption."
+          fi
+
+          if [ -f /opt/trade/user_data/.smtp-monitor.env ]; then
+            if [ "${RESTART_MONITOR}" = "true" ] || ! systemctl is-active --quiet p5-monitor.service; then
+              echo "[deploy] Restarting p5-monitor.service..."
+              systemctl restart p5-monitor.service
+            else
+              echo "[deploy] p5-monitor.service unchanged & active."
+            fi
+          else
+            echo "[deploy] /opt/trade/user_data/.smtp-monitor.env not present yet; skipping p5-monitor start."
+          fi
+
+          if [ "${RESTART_DASHBOARD}" = "true" ] || ! systemctl is-active --quiet p5-dashboard.service; then
+            echo "[deploy] Restarting p5-dashboard.service..."
+            systemctl restart p5-dashboard.service
+          else
+            echo "[deploy] p5-dashboard.service unchanged & active."
+          fi
+
+          sleep 3
+          echo "=== Service Status ==="
+          systemctl is-active p5-bot.service
+          systemctl is-active p5-dashboard.service
+          if [ -f /opt/trade/user_data/.smtp-monitor.env ]; then
+            systemctl is-active p5-monitor.service
+          fi
+
+          echo "=== Dashboard Local Health Check ==="
+          curl -fsS http://127.0.0.1:8080/api/auth/me
+          echo ""
+          EOF

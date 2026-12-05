@@ -6,6 +6,7 @@ import json
 import os
 import pathlib
 import subprocess
+import sys
 from typing import Any
 
 from pydantic import BaseModel, Field, model_validator
@@ -13,7 +14,16 @@ from pydantic import BaseModel, Field, model_validator
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 CONFIG_PATH = ROOT / "user_data" / "config.turtle-p5.json"
 SMTP_ENV_PATH = ROOT / "user_data" / ".smtp-monitor.env"
-PYTHON_EXE = ROOT / ".venv" / "Scripts" / "python.exe"
+
+
+def _resolve_python_exe() -> pathlib.Path:
+    for candidate in (ROOT / ".venv" / "bin" / "python", ROOT / ".venv" / "Scripts" / "python.exe"):
+        if candidate.exists():
+            return candidate
+    return pathlib.Path(sys.executable)
+
+
+PYTHON_EXE = _resolve_python_exe()
 MONITOR_SCRIPT = ROOT / "scripts" / "monitor_turtle_p5.py"
 
 

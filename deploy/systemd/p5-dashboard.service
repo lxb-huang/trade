@@ -1,0 +1,18 @@
+[Unit]
+Description=P5 Turtle Portfolio Real-Time Admin Dashboard (FastAPI + Vue 3)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/trade
+Environment=PYTHONUTF8=1
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/trade/.venv/bin/python /opt/trade/scripts/run_dashboard.py --host 127.0.0.1 --port 8080
+Restart=always
+RestartSec=5
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target

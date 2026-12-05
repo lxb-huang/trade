@@ -1,0 +1,19 @@
+[Unit]
+Description=P5 Turtle Portfolio 163 SMTP Monitor Daemon
+After=network-online.target p5-bot.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/trade
+Environment=PYTHONUTF8=1
+Environment=PYTHONUNBUFFERED=1
+ExecStartPre=/usr/bin/mkdir -p /opt/trade/user_data/logs
+ExecStart=/opt/trade/.venv/bin/python /opt/trade/scripts/monitor_turtle_p5.py --check-seconds 60 --routine-minutes 30
+Restart=always
+RestartSec=15
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target

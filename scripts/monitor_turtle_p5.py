@@ -22,6 +22,11 @@ import ccxt
 import numpy as np
 import pandas as pd
 
+try:
+    import psutil
+except ImportError:
+    psutil = None  # type: ignore[assignment]
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 ENV_FILE = ROOT / "user_data" / ".smtp-monitor.env"
 STATE_FILE = ROOT / "user_data" / ".p5-monitor-state.json"
@@ -69,12 +74,34 @@ def load_smtp_config(env_path: pathlib.Path) -> dict[str, str]:
 
 
 def check_process() -> list[str]:
+    if psutil is not None:
+        pids: list[str] = []
+        try:
+            for proc in psutil.process_iter(["pid", "name", "cmdline"]):
+                info = proc.info
+                name = (info.get("name") or "").lower()
+                if "python" not in name:
+                    continue
+                cmdline = " ".join(info.get("cmdline") or [])
+                if "config.turtle-p5.json" in cmdline:
+                    pids.append(str(info["pid"]))
+            return sorted(set(pids))
+        except Exception:
+            pass
+
+    if os.name == "nt":
+        out = subprocess.run(
+            [
+                "powershell", "-NoProfile", "-Command",
+                "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'config\\.turtle-p5\\.json' -and $_.Name -match 'python' } | Select-Object -ExpandProperty ProcessId",
+            ],
+            capture_output=True, text=True, timeout=15,
+        )
+        return [p.strip() for p in out.stdout.splitlines() if p.strip().isdigit()]
+
     out = subprocess.run(
-        [
-            "powershell", "-NoProfile", "-Command",
-            "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'config\\.turtle-p5\\.json' -and $_.Name -match 'python' } | Select-Object -ExpandProperty ProcessId",
-        ],
-        capture_output=True, text=True, timeout=15,
+        ["pgrep", "-f", "config.turtle-p5.json"],
+        capture_output=True, text=True, timeout=10,
     )
     return [p.strip() for p in out.stdout.splitlines() if p.strip().isdigit()]
 

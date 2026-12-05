@@ -97,6 +97,9 @@ class ServiceActionRequest(BaseModel):
     check_seconds: int = 60
 
 
+COOKIE_SECURE = os.environ.get("DASHBOARD_COOKIE_SECURE", "0") == "1"
+
+
 def _client_ip(request: Request) -> str:
     return request.client.host if request.client else "unknown"
 
@@ -116,6 +119,7 @@ def login(payload: LoginRequest, request: Request, response: Response):
         value=token,
         max_age=SESSION_TTL_SECONDS,
         httponly=True,
+        secure=COOKIE_SECURE,
         samesite="lax",
     )
     auth_manager.record_audit(payload.username.strip(), "login", "管理员登录后台", ip)
@@ -152,6 +156,7 @@ def change_password(
         value=new_token,
         max_age=SESSION_TTL_SECONDS,
         httponly=True,
+        secure=COOKIE_SECURE,
         samesite="lax",
     )
     return {"ok": True, "message": "密码已更新"}
