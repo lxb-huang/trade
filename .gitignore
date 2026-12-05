@@ -6,6 +6,12 @@
 /user_data/backtest_results/
 /user_data/logs/
 /user_data/*.sqlite*
+/user_data/.smtp-monitor.env
+/user_data/.p5-monitor-state.json
+/user_data/.dashboard-auth.json
+/user_data/.dashboard-audit.jsonl
+/frontend/node_modules/
+/frontend/dist/
 __pycache__/
 /.idea/
 /scratch/

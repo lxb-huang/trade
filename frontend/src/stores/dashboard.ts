@@ -1,0 +1,386 @@
+import { defineStore } from 'pinia'
+import { ref } from 'vue'
+import { api, type ApiError, type MarketPairSnapshot, type OverviewPayload } from '../api/client'
+import {
+  GateDirectWsClient,
+  type DirectPairPatch,
+  type DirectStreamStats,
+} from '../services/gateDirectWs'
+
+export interface LiveCandle {
+  time: number
+  open: number
+  high: number
+  low: number
+  close: number
+}
+
+function round2(n: number): number {
+  return Math.round(n * 100) / 100
+}
+
+export const useDashboardStore = defineStore('dashboard', () => {
+  const checkedAuth = ref(false)
+  const authenticated = ref(false)
+  const username = ref<string | null>(null)
+  const overview = ref<OverviewPayload | null>(null)
+  const wsConnected = ref(false)
+  const loadingOverview = ref(false)
+  const priceFlash = ref<Record<string, 'up' | 'down' | ''>>({})
+  const latestCandles = ref<Record<string, LiveCandle>>({})
+  const directStream = ref<DirectStreamStats>({
+    connected: false,
+    tickCount: 0,
+    ticksPerSec: 0,
+    avgGapMs: null,
+    oneWayMs: null,
+    updatedAt: '',
+  })
+
+  let ws: WebSocket | null = null
+  let directClient: GateDirectWsClient | null = null
+  let reconnectTimer: number | null = null
+  const lastPrices: Record<string, number> = {}
+  const flashTimers: Record<string, number> = {}
+  const directPairCache: Record<string, DirectPairPatch> = {}
+
+  function triggerFlash(pair: string, nextLive: number) {
+    const prev = lastPrices[pair]
+    if (prev !== undefined && prev !== nextLive) {
+      const dir = nextLive > prev ? 'up' : 'down'
+      priceFlash.value = { ...priceFlash.value, [pair]: dir }
+      if (flashTimers[pair]) window.clearTimeout(flashTimers[pair])
+      flashTimers[pair] = window.setTimeout(() => {
+        priceFlash.value = { ...priceFlash.value, [pair]: '' }
+      }, 220)
+    }
+    lastPrices[pair] = nextLive
+  }
+
+  function recordPriceTicks(pairs: MarketPairSnapshot[]) {
+    for (const p of pairs) {
+      triggerFlash(p.pair, p.live)
+    }
+  }
+
+  function recomputePortfolioInPlace(data: OverviewPayload, priceByPair: Record<string, MarketPairSnapshot>) {
+    const pf = data.portfolio
+    let totGross = 0
+    let totFees = 0
+    let totNet = 0
+
+    for (const pos of pf.open_positions) {
+      const snap = priceByPair[pos.pair]
+      if (!snap) continue
+      const curPx = snap.live
+      const dir = pos.is_short ? -1 : 1
+      const feeOpen = pos.fee_open ?? 0.00075
+      const feeClose = pos.fee_close ?? 0.00075
+      const gross = dir * pos.amount * (curPx - pos.open_rate)
+      const estFees = pos.amount * (pos.open_rate * feeOpen + curPx * feeClose)
+      const net = gross - estFees + pos.funding_fees
+
+      pos.current_rate = curPx
+      pos.mark_price = snap.mark
+      pos.price_move_pct = round2((dir * (curPx - pos.open_rate)) / pos.open_rate * 100)
+      pos.gross_unreal_usdt = round2(gross)
+      pos.est_fees_usdt = round2(estFees)
+      pos.net_unreal_usdt = round2(net)
+      pos.roi_margin_pct = pos.stake_amount > 0 ? round2((net / pos.stake_amount) * 100) : 0
+      if (pos.stop_loss) {
+        pos.dist_to_stop_pct = round2((dir * (curPx - pos.stop_loss)) / curPx * 100)
+      }
+
+      totGross += gross
+      totFees += estFees
+      totNet += net
+    }
+
+    const estEquity = pf.realized_wallet + totNet
+    pf.unrealized_gross = round2(totGross)
+    pf.est_fees = round2(totFees)
+    pf.unrealized_net = round2(totNet)
+    pf.estimated_equity = round2(estEquity)
+    pf.total_return_pct = pf.initial_wallet > 0 ? round2(((estEquity - pf.initial_wallet) / pf.initial_wallet) * 100) : 0
+  }
+
+  function applyDirectPatches(patches: Record<string, DirectPairPatch>, stats: DirectStreamStats) {
+    directStream.value = stats
+    const patchEntries = Object.entries(patches)
+    for (const [pair, patch] of patchEntries) {
+      directPairCache[pair] = { ...(directPairCache[pair] || {}), ...patch }
+    }
+    const data = overview.value
+    if (!data || patchEntries.length === 0) return
+
+    const byPair: Record<string, MarketPairSnapshot> = {}
+    let priceChanged = false
+    const nextCandles: Record<string, LiveCandle> = { ...latestCandles.value }
+    let candleUpdated = false
+
+    for (const snap of data.market.pairs) {
+      const patch = patches[snap.pair]
+      if (patch) {
+        if (patch.live !== undefined && patch.live > 0) {
+          if (snap.live !== patch.live) {
+            triggerFlash(snap.pair, patch.live)
+            priceChanged = true
+          }
+          snap.live = patch.live
+          if (snap.live > 0) {
+            snap.atr_pct = (snap.atr / snap.live) * 100
+            const span = Math.max(snap.ch_high_entry - snap.ch_low_entry, 1e-9)
+            snap.pos_in_entry_pct = Math.max(0, Math.min(100, ((snap.live - snap.ch_low_entry) / span) * 100))
+            snap.dist_short_pct = ((snap.ch_low_entry - snap.live) / snap.live) * 100
+            snap.dist_long_pct = ((snap.ch_high_entry - snap.live) / snap.live) * 100
+          }
+          const bar = nextCandles[snap.pair]
+          if (bar) {
+            nextCandles[snap.pair] = {
+              ...bar,
+              close: patch.live,
+              high: Math.max(bar.high, patch.live),
+              low: Math.min(bar.low, patch.live),
+            }
+            candleUpdated = true
+          }
+        }
+        if (patch.mark !== undefined && patch.mark > 0) snap.mark = patch.mark
+        if (patch.change_24h_pct !== undefined) snap.change_24h_pct = patch.change_24h_pct
+        if (patch.bid !== undefined) snap.bid = patch.bid
+        if (patch.bid_size !== undefined) snap.bid_size = patch.bid_size
+        if (patch.ask !== undefined) snap.ask = patch.ask
+        if (patch.ask_size !== undefined) snap.ask_size = patch.ask_size
+        if (patch.spread_bps !== undefined) snap.spread_bps = patch.spread_bps
+      }
+      byPair[snap.pair] = snap
+    }
+
+    if (priceChanged) {
+      recomputePortfolioInPlace(data, byPair)
+    }
+    if (candleUpdated) {
+      latestCandles.value = nextCandles
+    }
+  }
+
+  function mergeOverviewWithDirectCache(incoming: OverviewPayload): OverviewPayload {
+    if (!directStream.value.connected) return incoming
+    const byPair: Record<string, MarketPairSnapshot> = {}
+    let patchedAnyPrice = false
+    for (const snap of incoming.market.pairs) {
+      const cached = directPairCache[snap.pair]
+      if (cached) {
+        if (cached.live !== undefined && cached.live > 0) {
+          snap.live = cached.live
+          patchedAnyPrice = true
+          const span = Math.max(snap.ch_high_entry - snap.ch_low_entry, 1e-9)
+          snap.atr_pct = (snap.atr / snap.live) * 100
+          snap.pos_in_entry_pct = Math.max(0, Math.min(100, ((snap.live - snap.ch_low_entry) / span) * 100))
+          snap.dist_short_pct = ((snap.ch_low_entry - snap.live) / snap.live) * 100
+          snap.dist_long_pct = ((snap.ch_high_entry - snap.live) / snap.live) * 100
+        }
+        if (cached.mark !== undefined && cached.mark > 0) snap.mark = cached.mark
+        if (cached.change_24h_pct !== undefined) snap.change_24h_pct = cached.change_24h_pct
+        if (cached.bid !== undefined) snap.bid = cached.bid
+        if (cached.bid_size !== undefined) snap.bid_size = cached.bid_size
+        if (cached.ask !== undefined) snap.ask = cached.ask
+        if (cached.ask_size !== undefined) snap.ask_size = cached.ask_size
+        if (cached.spread_bps !== undefined) snap.spread_bps = cached.spread_bps
+      }
+      byPair[snap.pair] = snap
+    }
+    if (patchedAnyPrice) {
+      recomputePortfolioInPlace(incoming, byPair)
+    }
+    return incoming
+  }
+
+  async function checkSession() {
+    try {
+      const res = await api.me()
+      authenticated.value = res.authenticated
+      username.value = res.username
+    } catch {
+      authenticated.value = false
+      username.value = null
+    } finally {
+      checkedAuth.value = true
+    }
+  }
+
+  async function login(user: string, pass: string) {
+    const res = await api.login(user, pass)
+    authenticated.value = res.authenticated
+    username.value = res.username
+    await fetchOverview()
+    connectWs()
+  }
+
+  async function logout() {
+    disconnectWs()
+    try {
+      await api.logout()
+    } finally {
+      authenticated.value = false
+      username.value = null
+      overview.value = null
+    }
+  }
+
+  async function fetchOverview() {
+    loadingOverview.value = true
+    try {
+      const data = await api.overview()
+      overview.value = mergeOverviewWithDirectCache(data)
+      recordPriceTicks(overview.value.market.pairs)
+    } catch (err) {
+      if ((err as ApiError).status === 401) {
+        authenticated.value = false
+        disconnectWs()
+      }
+      throw err
+    } finally {
+      loadingOverview.value = false
+    }
+  }
+
+  function connectWs() {
+    disconnectWs()
+    if (!authenticated.value) return
+
+    // 1. 启动浏览器直连 Gate 永续 WebSocket（60fps requestAnimationFrame 零中转极速行情）
+    directClient = new GateDirectWsClient((patches, stats) => {
+      applyDirectPatches(patches, stats)
+    })
+    directClient.start()
+
+    // 2. 启动本地后台 /ws/live（负责 SQLite 持仓、进程心跳、330/60 通道校准及直连断线时的 30fps 兜底）
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+    const url = `${proto}//${window.location.host}/ws/live`
+    let opened = false
+    ws = new WebSocket(url)
+    ws.onopen = () => {
+      opened = true
+      wsConnected.value = true
+    }
+    ws.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(ev.data)
+        if (msg.type === 'overview' && msg.data) {
+          overview.value = mergeOverviewWithDirectCache(msg.data)
+          if (!directStream.value.connected) {
+            recordPriceTicks(overview.value.market.pairs)
+          }
+        } else if (msg.type === 'tick' && msg.data && overview.value) {
+          if (msg.data.latest_candles) {
+            // 无论是否直连，同步后端最新 4h K 线基准时间戳，并用直连最新价校准收盘价
+            const mergedCandles: Record<string, LiveCandle> = {}
+            for (const [pair, bar] of Object.entries<LiveCandle>(msg.data.latest_candles)) {
+              const cachedLive = directStream.value.connected ? directPairCache[pair]?.live : undefined
+              if (cachedLive && cachedLive > 0) {
+                mergedCandles[pair] = {
+                  ...bar,
+                  close: cachedLive,
+                  high: Math.max(bar.high, cachedLive),
+                  low: Math.min(bar.low, cachedLive),
+                }
+              } else {
+                mergedCandles[pair] = bar
+              }
+            }
+            latestCandles.value = mergedCandles
+          }
+          // 仅当浏览器直连 Gate WS 未就绪时，采用后端 30fps 推送作为兜底
+          if (!directStream.value.connected) {
+            overview.value = {
+              ...overview.value,
+              portfolio: msg.data.portfolio,
+              market: msg.data.market,
+            }
+            recordPriceTicks(msg.data.market.pairs)
+          } else {
+            // 直连活跃时仍更新后台流状态元信息
+            overview.value.market.stream = msg.data.market.stream
+          }
+        }
+      } catch {
+        // ignore malformed frame
+      }
+    }
+    ws.onclose = async (ev) => {
+      wsConnected.value = false
+      if (ev.code === 4401) {
+        authenticated.value = false
+        return
+      }
+      if (!opened && authenticated.value) {
+        await checkSession()
+      }
+      if (authenticated.value) {
+        reconnectTimer = window.setTimeout(() => connectWs(), 2500)
+      }
+    }
+    ws.onerror = () => {
+      wsConnected.value = false
+    }
+  }
+
+  function disconnectWs() {
+    if (reconnectTimer !== null) {
+      window.clearTimeout(reconnectTimer)
+      reconnectTimer = null
+    }
+    if (directClient) {
+      directClient.stop()
+      directClient = null
+    }
+    directStream.value = {
+      connected: false,
+      tickCount: 0,
+      ticksPerSec: 0,
+      avgGapMs: null,
+      oneWayMs: null,
+      updatedAt: '',
+    }
+    if (ws) {
+      ws.onclose = null
+      ws.close()
+      ws = null
+    }
+    wsConnected.value = false
+  }
+
+  function seedLatestCandle(pair: string, bar: LiveCandle) {
+    const cachedLive = directStream.value.connected ? directPairCache[pair]?.live : undefined
+    const seeded: LiveCandle =
+      cachedLive && cachedLive > 0
+        ? {
+            ...bar,
+            close: cachedLive,
+            high: Math.max(bar.high, cachedLive),
+            low: Math.min(bar.low, cachedLive),
+          }
+        : { ...bar }
+    latestCandles.value = { ...latestCandles.value, [pair]: seeded }
+  }
+
+  return {
+    checkedAuth,
+    authenticated,
+    username,
+    overview,
+    wsConnected,
+    loadingOverview,
+    priceFlash,
+    latestCandles,
+    directStream,
+    seedLatestCandle,
+    checkSession,
+    login,
+    logout,
+    fetchOverview,
+    connectWs,
+    disconnectWs,
+  }
+})
