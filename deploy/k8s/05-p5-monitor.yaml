@@ -24,7 +24,7 @@ spec:
         - name: p5-monitor
           image: ghcr.io/lxb-huang/trade:latest
           imagePullPolicy: IfNotPresent
-          command:
+          args:
             - python
             - /app/scripts/monitor_turtle_p5.py
             - --check-seconds

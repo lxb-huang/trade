@@ -42,7 +42,7 @@ spec:
         - name: p5-bot
           image: ghcr.io/lxb-huang/trade:latest
           imagePullPolicy: IfNotPresent
-          command:
+          args:
             - sh
             - -c
             - exec python -m freqtrade trade -c /app/shared/config.turtle-p5.json --db-url "$P5_DB_URL" --logfile /app/shared/logs/turtle-p5-dryrun.log
