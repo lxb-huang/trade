@@ -6,6 +6,7 @@ import asyncio
 import datetime
 import json
 import logging
+import os
 import pathlib
 import sys
 import time
@@ -17,7 +18,8 @@ import pandas as pd
 import websockets
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-CONFIG_PATH = ROOT / "user_data" / "config.turtle-p5.json"
+DATA_DIR = pathlib.Path(os.environ.get("P5_DATA_DIR") or (ROOT / "user_data"))
+CONFIG_PATH = DATA_DIR / "config.turtle-p5.json"
 PAIRS = ("BTC/USDT:USDT", "ETH/USDT:USDT", "SOL/USDT:USDT")
 CONTRACT_TO_PAIR = {f"{p.split('/')[0]}_USDT": p for p in PAIRS}
 CONTRACTS = list(CONTRACT_TO_PAIR.keys())

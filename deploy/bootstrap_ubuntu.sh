@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# P5 海龟量化系统 Ubuntu 24.04 / 22.04 一键初始化脚本（幂等，可重复执行）
+# P5 海龟量化系统 Ubuntu 26.04 / 24.04 一键初始化脚本（幂等，可重复执行）
 APP_DIR="${APP_DIR:-/opt/trade}"
 PYTHON_BIN="${PYTHON_BIN:-python3}"
 

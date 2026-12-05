@@ -1,19 +1,25 @@
-"""只读 SQLite 交易数据库查询与毫秒级内存浮盈重算服务（绝不锁住 Freqtrade 写库）。"""
+"""交易数据库查询与毫秒级内存浮盈重算服务（支持 PostgreSQL 与只读 SQLite 双后端）。"""
 
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import sqlite3
 import time
 from typing import Any
 
+from sqlalchemy import create_engine, text
+from sqlalchemy.engine import Engine
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-DB_PATH = ROOT / "user_data" / "trades-turtle-p5-dryrun.sqlite"
-CONFIG_PATH = ROOT / "user_data" / "config.turtle-p5.json"
+DATA_DIR = pathlib.Path(os.environ.get("P5_DATA_DIR") or (ROOT / "user_data"))
+DB_PATH = DATA_DIR / "trades-turtle-p5-dryrun.sqlite"
+CONFIG_PATH = DATA_DIR / "config.turtle-p5.json"
 
 _CACHE_TTL_SEC = 3.0
 _db_cache: dict[str, Any] = {"ts": 0.0, "rows": [], "order_cnt": 0, "initial_wallet": 1000.0}
+_sa_engines: dict[str, Engine] = {}
 
 
 def _initial_wallet() -> float:
@@ -21,6 +27,43 @@ def _initial_wallet() -> float:
         return float(json.loads(CONFIG_PATH.read_text(encoding="utf-8")).get("dry_run_wallet", 1000.0))
     except Exception:
         return 1000.0
+
+
+def resolve_db_url() -> str:
+    env_url = os.environ.get("P5_DB_URL", "").strip()
+    if env_url:
+        return env_url
+    try:
+        cfg_url = str(json.loads(CONFIG_PATH.read_text(encoding="utf-8")).get("db_url") or "").strip()
+        if cfg_url:
+            return cfg_url
+    except Exception:
+        pass
+    return f"sqlite:///{DB_PATH.as_posix()}"
+
+
+def _get_sa_engine(db_url: str) -> Engine:
+    eng = _sa_engines.get(db_url)
+    if eng is None:
+        kwargs: dict[str, Any] = {"pool_pre_ping": True}
+        if not db_url.startswith("sqlite"):
+            kwargs["pool_size"] = 2
+            kwargs["max_overflow"] = 4
+        eng = create_engine(db_url, **kwargs)
+        _sa_engines[db_url] = eng
+    return eng
+
+
+def _read_sqlalchemy_rows(db_url: str) -> tuple[list[dict[str, Any]], int]:
+    eng = _get_sa_engine(db_url)
+    try:
+        with eng.connect() as conn:
+            trades = [dict(r) for r in conn.execute(text("SELECT * FROM trades ORDER BY id")).mappings().all()]
+            order_cnt = int(conn.execute(text("SELECT COUNT(*) FROM orders")).scalar() or 0)
+            return trades, order_cnt
+    except Exception:
+        # 首次启动 Freqtrade 尚未建表时优雅返回空仓，避免接口 500
+        return [], 0
 
 
 def _read_sqlite_rows(db_path: pathlib.Path = DB_PATH) -> tuple[list[dict[str, Any]], int]:
@@ -34,12 +77,29 @@ def _read_sqlite_rows(db_path: pathlib.Path = DB_PATH) -> tuple[list[dict[str, A
         trades = [dict(row) for row in cur.execute("SELECT * FROM trades ORDER BY id").fetchall()]
         order_cnt = int(cur.execute("SELECT COUNT(*) FROM orders").fetchone()[0])
         return trades, order_cnt
+    except sqlite3.OperationalError:
+        return [], 0
     finally:
         con.close()
 
 
-def refresh_trade_cache(db_path: pathlib.Path = DB_PATH) -> None:
-    rows, order_cnt = _read_sqlite_rows(db_path)
+def _read_db_rows(db_path: pathlib.Path | None = None) -> tuple[list[dict[str, Any]], int]:
+    if db_path is not None:
+        return _read_sqlite_rows(db_path)
+    db_url = resolve_db_url()
+    if db_url.startswith("postgresql") or db_url.startswith("postgres"):
+        return _read_sqlalchemy_rows(db_url)
+    if db_url.startswith("sqlite:///"):
+        raw = db_url[len("sqlite:///"):]
+        p = pathlib.Path(raw)
+        if not p.is_absolute():
+            p = ROOT / p
+        return _read_sqlite_rows(p)
+    return _read_sqlite_rows(DB_PATH)
+
+
+def refresh_trade_cache(db_path: pathlib.Path | None = None) -> None:
+    rows, order_cnt = _read_db_rows(db_path)
     _db_cache["rows"] = rows
     _db_cache["order_cnt"] = order_cnt
     _db_cache["initial_wallet"] = _initial_wallet()
@@ -184,10 +244,13 @@ def _compute_snapshot(
     }
 
 
-def get_portfolio_snapshot(market_by_pair: dict[str, dict[str, Any]], db_path: pathlib.Path = DB_PATH) -> dict[str, Any]:
-    rows, order_cnt = _read_sqlite_rows(db_path)
+def get_portfolio_snapshot(
+    market_by_pair: dict[str, dict[str, Any]],
+    db_path: pathlib.Path | None = None,
+) -> dict[str, Any]:
+    rows, order_cnt = _read_db_rows(db_path)
     initial_wallet = _initial_wallet()
-    if db_path == DB_PATH:
+    if db_path is None or db_path == DB_PATH:
         _db_cache["rows"] = rows
         _db_cache["order_cnt"] = order_cnt
         _db_cache["initial_wallet"] = initial_wallet

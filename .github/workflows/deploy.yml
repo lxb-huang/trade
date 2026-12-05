@@ -1,4 +1,4 @@
-name: CI Build & Auto Deploy P5 Quant
+name: CI Build & Auto Deploy P5 Quant (K3s + PostgreSQL)
 
 on:
   push:
@@ -8,17 +8,24 @@ on:
   workflow_dispatch:
     inputs:
       force_restart_all:
-        description: "强制重启全部 3 个服务（bot / monitor / dashboard）"
+        description: "强制滚动更新全部 3 个 K8s 服务（p5-bot / p5-monitor / p5-dashboard）"
         required: false
         default: "false"
 
+permissions:
+  contents: read
+  packages: write
+
 concurrency:
-  group: deploy-${{ github.ref }}
+  group: deploy-k3s-${{ github.ref }}
   cancel-in-progress: false
 
+env:
+  IMAGE_NAME: ghcr.io/${{ github.repository }}
+
 jobs:
-  ci-build:
-    name: Test & Build Linux Artifacts (Ubuntu 26.04)
+  ci-test:
+    name: Rust & Python Unit Tests (Ubuntu 26.04)
     runs-on: ubuntu-26.04
     steps:
       - name: Checkout repository
@@ -43,21 +50,6 @@ jobs:
         run: |
           cargo test --locked
           cargo build --release --locked
-          ls -lh target/release/librust_quant.so
-
-      - name: Setup Node.js 20
-        uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-          cache: "npm"
-          cache-dependency-path: frontend/package-lock.json
-
-      - name: Build Vue 3 dashboard frontend
-        working-directory: frontend
-        run: |
-          npm ci
-          npm run build
-          ls -lh dist/index.html dist/assets/
 
       - name: Setup Python 3.14
         uses: actions/setup-python@v5
@@ -68,23 +60,52 @@ jobs:
       - name: Install Python test runtime & run all unit tests
         run: |
           python -m pip install --upgrade pip wheel
-          python -m pip install --prefer-binary "freqtrade>=2026.1,<2027.0"
+          python -m pip install --prefer-binary "freqtrade>=2026.1,<2027.0" "psycopg[binary]>=3.2,<4.0"
           python -B -m unittest discover -s tests -v
 
-      - name: Package Linux build artifacts
+  build-push-image:
+    name: Build & Push Docker Image to GHCR
+    needs: ci-test
+    runs-on: ubuntu-26.04
+    outputs:
+      image_tag: ${{ steps.meta.outputs.image_tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compute lowercase image tag
+        id: meta
         run: |
-          tar -czf /tmp/p5-build-artifacts.tar.gz target/release/librust_quant.so frontend/dist
+          LOWER_REPO=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+          SHORT_SHA=$(echo "${{ github.sha }}" | cut -c1-8)
+          echo "repo=${LOWER_REPO}" >> "$GITHUB_OUTPUT"
+          echo "image_tag=ghcr.io/${LOWER_REPO}:sha-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "latest_tag=ghcr.io/${LOWER_REPO}:latest" >> "$GITHUB_OUTPUT"
 
-      - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
         with:
-          name: p5-build-artifacts
-          path: /tmp/p5-build-artifacts.tar.gz
-          retention-days: 7
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
-  deploy:
-    name: Deploy to Cloud Server
-    needs: ci-build
+      - name: Build and push multi-stage image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.image_tag }}
+            ${{ steps.meta.outputs.latest_tag }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy-k3s:
+    name: Deploy to K3s Cluster (PostgreSQL + 3 Pods)
+    needs: build-push-image
     runs-on: ubuntu-26.04
     steps:
       - name: Check deploy secrets configured
@@ -95,7 +116,7 @@ jobs:
         run: |
           if [ -z "$DEPLOY_HOST" ] || [ -z "$DEPLOY_SSH_KEY" ]; then
             echo "ready=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::尚未配置 DEPLOY_HOST / DEPLOY_SSH_KEY Secrets，跳过远端部署，仅完成 CI 构建与测试。"
+            echo "::notice::尚未配置 DEPLOY_HOST / DEPLOY_SSH_KEY Secrets，跳过远端 K3s 部署。"
           else
             echo "ready=true" >> "$GITHUB_OUTPUT"
           fi
@@ -106,47 +127,34 @@ jobs:
         with:
           fetch-depth: 2
 
-      - name: Download build artifacts
-        if: steps.check.outputs.ready == 'true'
-        uses: actions/download-artifact@v4
-        with:
-          name: p5-build-artifacts
-          path: /tmp
-
-      - name: Extract compiled Linux binary and frontend dist
-        if: steps.check.outputs.ready == 'true'
-        run: |
-          tar -xzf /tmp/p5-build-artifacts.tar.gz -C .
-          ls -lh target/release/librust_quant.so frontend/dist/index.html
-
-      - name: Determine changed services for minimal-disruption restart
+      - name: Determine changed workloads
         if: steps.check.outputs.ready == 'true'
         id: diff
         run: |
           FORCE="${{ github.event.inputs.force_restart_all || 'false' }}"
           if [ "$FORCE" = "true" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "restart_bot=true" >> "$GITHUB_OUTPUT"
-            echo "restart_monitor=true" >> "$GITHUB_OUTPUT"
-            echo "restart_dashboard=true" >> "$GITHUB_OUTPUT"
+            echo "update_bot=true" >> "$GITHUB_OUTPUT"
+            echo "update_monitor=true" >> "$GITHUB_OUTPUT"
+            echo "update_dashboard=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           CHANGED=$(git diff --name-only HEAD~1 HEAD 2>/dev/null || echo "ALL")
           echo "Changed files:"
           echo "$CHANGED"
-          if echo "$CHANGED" | grep -qE '^(ALL|src/|Cargo\.|user_data/strategies/|user_data/config\.turtle-p5\.json|deploy/systemd/p5-bot\.service)'; then
-            echo "restart_bot=true" >> "$GITHUB_OUTPUT"
+          if echo "$CHANGED" | grep -qE '^(ALL|Dockerfile|src/|Cargo\.|user_data/strategies/|user_data/config\.turtle-p5\.json|deploy/k8s/04-p5-bot\.yaml|deploy/k8s/entrypoint\.sh)'; then
+            echo "update_bot=true" >> "$GITHUB_OUTPUT"
           else
-            echo "restart_bot=false" >> "$GITHUB_OUTPUT"
+            echo "update_bot=false" >> "$GITHUB_OUTPUT"
           fi
-          if echo "$CHANGED" | grep -qE '^(ALL|scripts/monitor_turtle_p5\.py|src/|Cargo\.|deploy/systemd/p5-monitor\.service)'; then
-            echo "restart_monitor=true" >> "$GITHUB_OUTPUT"
+          if echo "$CHANGED" | grep -qE '^(ALL|Dockerfile|scripts/monitor_turtle_p5\.py|src/|Cargo\.|deploy/k8s/05-p5-monitor\.yaml|deploy/k8s/entrypoint\.sh)'; then
+            echo "update_monitor=true" >> "$GITHUB_OUTPUT"
           else
-            echo "restart_monitor=false" >> "$GITHUB_OUTPUT"
+            echo "update_monitor=false" >> "$GITHUB_OUTPUT"
           fi
-          if echo "$CHANGED" | grep -qE '^(ALL|web/|frontend/|scripts/run_dashboard\.py|deploy/systemd/p5-dashboard\.service)'; then
-            echo "restart_dashboard=true" >> "$GITHUB_OUTPUT"
+          if echo "$CHANGED" | grep -qE '^(ALL|Dockerfile|web/|frontend/|scripts/run_dashboard\.py|deploy/k8s/06-p5-dashboard\.yaml|deploy/k8s/entrypoint\.sh)'; then
+            echo "update_dashboard=true" >> "$GITHUB_OUTPUT"
           else
-            echo "restart_dashboard=false" >> "$GITHUB_OUTPUT"
+            echo "update_dashboard=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Configure SSH key
@@ -162,7 +170,7 @@ jobs:
           chmod 600 ~/.ssh/deploy_key
           ssh-keyscan -p "$DEPLOY_PORT" -H "$DEPLOY_HOST" >> ~/.ssh/known_hosts 2>/dev/null || true
 
-      - name: Sync repository & built artifacts to /opt/trade
+      - name: Sync K8s manifests to server
         if: steps.check.outputs.ready == 'true'
         env:
           DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
@@ -170,92 +178,80 @@ jobs:
           DEPLOY_PORT: ${{ secrets.DEPLOY_PORT || '22' }}
         run: |
           SSH_CMD="ssh -i ~/.ssh/deploy_key -p ${DEPLOY_PORT} -o StrictHostKeyChecking=no"
-          $SSH_CMD "${DEPLOY_USER}@${DEPLOY_HOST}" "mkdir -p /opt/trade/target/release /opt/trade/frontend/dist /opt/trade/user_data/logs"
+          $SSH_CMD "${DEPLOY_USER}@${DEPLOY_HOST}" "mkdir -p /opt/trade/k8s"
+          rsync -az --delete -e "$SSH_CMD" deploy/k8s/ "${DEPLOY_USER}@${DEPLOY_HOST}:/opt/trade/k8s/"
 
-          # 同步源码与配置（绝不覆盖服务器本地密钥、交易 SQLite 数据库、日志与虚拟环境）
-          rsync -az --delete \
-            -e "$SSH_CMD" \
-            --exclude='.git/' \
-            --exclude='.venv/' \
-            --exclude='.cargo-cache/' \
-            --exclude='target/' \
-            --exclude='frontend/node_modules/' \
-            --exclude='frontend/dist/' \
-            --exclude='__pycache__/' \
-            --exclude='user_data/.smtp-monitor.env' \
-            --exclude='user_data/.dashboard-auth.json' \
-            --exclude='user_data/.dashboard-audit.jsonl' \
-            --exclude='user_data/.p5-monitor-state.json' \
-            --exclude='user_data/*.sqlite*' \
-            --exclude='user_data/logs/' \
-            --exclude='user_data/data/' \
-            --exclude='user_data/backtest_results/' \
-            ./ "${DEPLOY_USER}@${DEPLOY_HOST}:/opt/trade/"
-
-          # 原子同步预编译的 Linux Rust 动态库与前端静态包
-          rsync -az -e "$SSH_CMD" \
-            target/release/librust_quant.so \
-            "${DEPLOY_USER}@${DEPLOY_HOST}:/opt/trade/target/release/librust_quant.so.new"
-          $SSH_CMD "${DEPLOY_USER}@${DEPLOY_HOST}" \
-            "mv -f /opt/trade/target/release/librust_quant.so.new /opt/trade/target/release/librust_quant.so"
-
-          rsync -az --delete -e "$SSH_CMD" \
-            frontend/dist/ \
-            "${DEPLOY_USER}@${DEPLOY_HOST}:/opt/trade/frontend/dist/"
-
-      - name: Reload systemd, smart-restart services, and verify health
+      - name: Pre-pull image into k3s containerd & rollout K8s workloads
         if: steps.check.outputs.ready == 'true'
         env:
           DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
           DEPLOY_USER: ${{ secrets.DEPLOY_USER || 'root' }}
           DEPLOY_PORT: ${{ secrets.DEPLOY_PORT || '22' }}
-          RESTART_BOT: ${{ steps.diff.outputs.restart_bot }}
-          RESTART_MONITOR: ${{ steps.diff.outputs.restart_monitor }}
-          RESTART_DASHBOARD: ${{ steps.diff.outputs.restart_dashboard }}
+          IMAGE_TAG: ${{ needs.build-push-image.outputs.image_tag }}
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPDATE_BOT: ${{ steps.diff.outputs.update_bot }}
+          UPDATE_MONITOR: ${{ steps.diff.outputs.update_monitor }}
+          UPDATE_DASHBOARD: ${{ steps.diff.outputs.update_dashboard }}
         run: |
           ssh -i ~/.ssh/deploy_key -p "${DEPLOY_PORT}" -o StrictHostKeyChecking=no "${DEPLOY_USER}@${DEPLOY_HOST}" \
-            "RESTART_BOT=${RESTART_BOT} RESTART_MONITOR=${RESTART_MONITOR} RESTART_DASHBOARD=${RESTART_DASHBOARD} bash -s" <<'EOF'
+            "IMAGE_TAG='${IMAGE_TAG}' GHCR_USER='${GHCR_USER}' GHCR_TOKEN='${GHCR_TOKEN}' UPDATE_BOT='${UPDATE_BOT}' UPDATE_MONITOR='${UPDATE_MONITOR}' UPDATE_DASHBOARD='${UPDATE_DASHBOARD}' bash -s" <<'EOF'
           set -euo pipefail
-          cp -f /opt/trade/deploy/systemd/p5-bot.service /etc/systemd/system/
-          cp -f /opt/trade/deploy/systemd/p5-monitor.service /etc/systemd/system/
-          cp -f /opt/trade/deploy/systemd/p5-dashboard.service /etc/systemd/system/
-          systemctl daemon-reload
-          systemctl enable p5-bot.service p5-monitor.service p5-dashboard.service
+          NS="p5-quant"
 
-          if [ "${RESTART_BOT}" = "true" ] || ! systemctl is-active --quiet p5-bot.service; then
-            echo "[deploy] Restarting p5-bot.service..."
-            systemctl restart p5-bot.service
-          else
-            echo "[deploy] p5-bot.service unchanged & active, keeping running without interruption."
-          fi
+          # 1. 刷新临时 GHCR pull secret 并直接预拉取镜像进 k3s 本地 containerd（避免 GITHUB_TOKEN 过期后 Pod 重启拉不到镜像）
+          k3s kubectl create namespace "${NS}" --dry-run=client -o yaml | k3s kubectl apply -f -
+          k3s kubectl -n "${NS}" create secret docker-registry ghcr-cred \
+            --docker-server=ghcr.io \
+            --docker-username="${GHCR_USER}" \
+            --docker-password="${GHCR_TOKEN}" \
+            --dry-run=client -o yaml | k3s kubectl apply -f -
 
-          if [ -f /opt/trade/user_data/.smtp-monitor.env ]; then
-            if [ "${RESTART_MONITOR}" = "true" ] || ! systemctl is-active --quiet p5-monitor.service; then
-              echo "[deploy] Restarting p5-monitor.service..."
-              systemctl restart p5-monitor.service
+          echo "Pre-pulling ${IMAGE_TAG} into k3s containerd..."
+          k3s crictl pull --creds "${GHCR_USER}:${GHCR_TOKEN}" "${IMAGE_TAG}"
+
+          # 2. 应用基础资源与 PostgreSQL StatefulSet
+          k3s kubectl apply -f /opt/trade/k8s/00-namespace.yaml
+          k3s kubectl apply -f /opt/trade/k8s/01-rbac.yaml
+          k3s kubectl apply -f /opt/trade/k8s/02-pvc.yaml
+          k3s kubectl apply -f /opt/trade/k8s/03-postgres.yaml
+          k3s kubectl -n "${NS}" rollout status statefulset/postgres --timeout=120s
+
+          # 3. 首次部署或按改动精准更新业务 Deployment（未改动的服务完全不动，零中断）
+          apply_and_update() {
+            local file="$1"
+            local deploy="$2"
+            local should_update="$3"
+            local existed="true"
+            k3s kubectl -n "${NS}" get deployment "${deploy}" >/dev/null 2>&1 || existed="false"
+            if [ "${existed}" = "false" ] || [ "${should_update}" = "true" ]; then
+              echo "[k3s] Deploying ${deploy} -> ${IMAGE_TAG}"
+              sed "s|ghcr.io/lxb-huang/trade:latest|${IMAGE_TAG}|g" "/opt/trade/k8s/${file}" | k3s kubectl apply -f -
+              k3s kubectl -n "${NS}" rollout status "deployment/${deploy}" --timeout=180s
             else
-              echo "[deploy] p5-monitor.service unchanged & active."
+              echo "[k3s] deployment/${deploy} unchanged, keeping running without interruption."
             fi
-          else
-            echo "[deploy] /opt/trade/user_data/.smtp-monitor.env not present yet; skipping p5-monitor start."
+          }
+
+          apply_and_update "04-p5-bot.yaml" "p5-bot" "${UPDATE_BOT}"
+          apply_and_update "05-p5-monitor.yaml" "p5-monitor" "${UPDATE_MONITOR}"
+          apply_and_update "06-p5-dashboard.yaml" "p5-dashboard" "${UPDATE_DASHBOARD}"
+
+          # 4. 如宿主机有预先同步的后台密码文件且 PVC 中尚未迁移，自动注入（保留用户自改密码）
+          if [ -f /opt/trade/user_data/.dashboard-auth.json ]; then
+            DASH_POD=$(k3s kubectl -n "${NS}" get pod -l app=p5-dashboard -o jsonpath='{.items[0].metadata.name}')
+            if [ -n "${DASH_POD}" ] && ! k3s kubectl -n "${NS}" exec "${DASH_POD}" -- test -f /app/shared/.auth-migrated; then
+              k3s kubectl -n "${NS}" cp /opt/trade/user_data/.dashboard-auth.json "${DASH_POD}:/app/shared/.dashboard-auth.json"
+              k3s kubectl -n "${NS}" exec "${DASH_POD}" -- touch /app/shared/.auth-migrated
+              k3s kubectl -n "${NS}" rollout restart deployment/p5-dashboard
+              k3s kubectl -n "${NS}" rollout status deployment/p5-dashboard --timeout=120s
+            fi
           fi
 
-          if [ "${RESTART_DASHBOARD}" = "true" ] || ! systemctl is-active --quiet p5-dashboard.service; then
-            echo "[deploy] Restarting p5-dashboard.service..."
-            systemctl restart p5-dashboard.service
-          else
-            echo "[deploy] p5-dashboard.service unchanged & active."
-          fi
-
-          sleep 3
-          echo "=== Service Status ==="
-          systemctl is-active p5-bot.service
-          systemctl is-active p5-dashboard.service
-          if [ -f /opt/trade/user_data/.smtp-monitor.env ]; then
-            systemctl is-active p5-monitor.service
-          fi
-
+          echo "=== K3s Pods Status ==="
+          k3s kubectl -n "${NS}" get pods -o wide
           echo "=== Dashboard Local Health Check ==="
+          sleep 2
           curl -fsS http://127.0.0.1:8080/api/auth/me
           echo ""
           EOF

@@ -110,7 +110,7 @@ export interface OverviewPayload {
     bot: {
       name: string
       running: boolean
-      pids: number[]
+      pids: (number | string)[]
       latest_heartbeat: string | null
       error_count: number
       warning_count: number
@@ -119,7 +119,7 @@ export interface OverviewPayload {
     monitor: {
       name: string
       running: boolean
-      pids: number[]
+      pids: (number | string)[]
       latest_sent: string | null
       error_count: number
       line_count: number

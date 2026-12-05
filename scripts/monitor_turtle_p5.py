@@ -19,8 +19,10 @@ import time
 from email.mime.text import MIMEText
 
 import ccxt
+import httpx
 import numpy as np
 import pandas as pd
+from sqlalchemy import create_engine, text
 
 try:
     import psutil
@@ -28,13 +30,17 @@ except ImportError:
     psutil = None  # type: ignore[assignment]
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-ENV_FILE = ROOT / "user_data" / ".smtp-monitor.env"
-STATE_FILE = ROOT / "user_data" / ".p5-monitor-state.json"
-LOG_FILE = ROOT / "user_data" / "logs" / "turtle-p5-monitor.log"
-BOT_LOG_FILE = ROOT / "user_data" / "logs" / "turtle-p5-dryrun.log"
-BOT_DB_FILE = ROOT / "user_data" / "trades-turtle-p5-dryrun.sqlite"
+DATA_DIR = pathlib.Path(os.environ.get("P5_DATA_DIR") or (ROOT / "user_data"))
+ENV_FILE = DATA_DIR / ".smtp-monitor.env"
+STATE_FILE = DATA_DIR / ".p5-monitor-state.json"
+LOG_FILE = DATA_DIR / "logs" / "turtle-p5-monitor.log"
+BOT_LOG_FILE = DATA_DIR / "logs" / "turtle-p5-dryrun.log"
+BOT_DB_FILE = DATA_DIR / "trades-turtle-p5-dryrun.sqlite"
+BOT_CONFIG_FILE = DATA_DIR / "config.turtle-p5.json"
+K8S_SA_DIR = pathlib.Path("/var/run/secrets/kubernetes.io/serviceaccount")
 PAIRS = ("BTC/USDT:USDT", "ETH/USDT:USDT", "SOL/USDT:USDT")
 TZ_CN = datetime.timezone(datetime.timedelta(hours=8))
+_sa_engine = None
 
 sys.path.insert(0, str(ROOT / "user_data" / "strategies"))
 from RustTurtlePerpetual import _TurtleSignal, _TurtleSignalEngine
@@ -74,6 +80,35 @@ def load_smtp_config(env_path: pathlib.Path) -> dict[str, str]:
 
 
 def check_process() -> list[str]:
+    # K8s 集群内：跨 Pod 无法通过本容器 psutil 看到 bot 进程，改为查询 K8s Pod 状态或共享日志心跳
+    if os.environ.get("KUBERNETES_SERVICE_HOST"):
+        if (K8S_SA_DIR / "token").exists():
+            try:
+                host = os.environ["KUBERNETES_SERVICE_HOST"]
+                port = os.environ.get("KUBERNETES_SERVICE_PORT", "443")
+                ns = os.environ.get("P5_K8S_NAMESPACE") or (K8S_SA_DIR / "namespace").read_text(encoding="utf-8").strip()
+                token = (K8S_SA_DIR / "token").read_text(encoding="utf-8").strip()
+                res = httpx.get(
+                    f"https://{host}:{port}/api/v1/namespaces/{ns}/pods",
+                    params={"labelSelector": "app=p5-bot"},
+                    headers={"Authorization": f"Bearer {token}"},
+                    verify=str(K8S_SA_DIR / "ca.crt"),
+                    timeout=5.0,
+                )
+                res.raise_for_status()
+                pods = [
+                    it["metadata"]["name"]
+                    for it in res.json().get("items", [])
+                    if it.get("status", {}).get("phase") == "Running"
+                ]
+                return pods
+            except Exception:
+                pass
+        # 兜底：若共享日志 5 分钟内有更新则视为存活
+        if BOT_LOG_FILE.exists() and (time.time() - BOT_LOG_FILE.stat().st_mtime) < 300:
+            return ["p5-bot-pod"]
+        return []
+
     if psutil is not None:
         pids: list[str] = []
         try:
@@ -122,15 +157,44 @@ def read_log_status() -> tuple[str, str, list[str], list[str]]:
     return state, latest_hb, errors, warnings
 
 
+def _resolve_db_url() -> str:
+    env_url = os.environ.get("P5_DB_URL", "").strip()
+    if env_url:
+        return env_url
+    try:
+        cfg_url = str(json.loads(BOT_CONFIG_FILE.read_text(encoding="utf-8")).get("db_url") or "").strip()
+        if cfg_url:
+            return cfg_url
+    except Exception:
+        pass
+    return f"sqlite:///{BOT_DB_FILE.as_posix()}"
+
+
 def read_db_status():
-    if not BOT_DB_FILE.exists():
-        return 1000.0, [], [], 0
-    con = sqlite3.connect(BOT_DB_FILE)
-    con.row_factory = sqlite3.Row
-    cur = con.cursor()
-    rows = [dict(r) for r in cur.execute("SELECT * FROM trades ORDER BY id").fetchall()]
-    order_cnt = cur.execute("SELECT COUNT(*) FROM orders").fetchone()[0]
-    con.close()
+    global _sa_engine
+    db_url = _resolve_db_url()
+    if db_url.startswith("postgresql") or db_url.startswith("postgres"):
+        try:
+            if _sa_engine is None:
+                _sa_engine = create_engine(db_url, pool_pre_ping=True, pool_size=2, max_overflow=2)
+            with _sa_engine.connect() as conn:
+                rows = [dict(r) for r in conn.execute(text("SELECT * FROM trades ORDER BY id")).mappings().all()]
+                order_cnt = int(conn.execute(text("SELECT COUNT(*) FROM orders")).scalar() or 0)
+        except Exception:
+            return 1000.0, [], [], 0
+    else:
+        if not BOT_DB_FILE.exists():
+            return 1000.0, [], [], 0
+        con = sqlite3.connect(BOT_DB_FILE)
+        con.row_factory = sqlite3.Row
+        try:
+            cur = con.cursor()
+            rows = [dict(r) for r in cur.execute("SELECT * FROM trades ORDER BY id").fetchall()]
+            order_cnt = cur.execute("SELECT COUNT(*) FROM orders").fetchone()[0]
+        except sqlite3.OperationalError:
+            return 1000.0, [], [], 0
+        finally:
+            con.close()
     open_trades = [r for r in rows if r["is_open"]]
     closed_trades = [r for r in rows if not r["is_open"]]
     realized = sum(float(r["close_profit_abs"] or 0.0) for r in closed_trades)

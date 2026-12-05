@@ -12,8 +12,9 @@ from typing import Any
 from pydantic import BaseModel, Field, model_validator
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-CONFIG_PATH = ROOT / "user_data" / "config.turtle-p5.json"
-SMTP_ENV_PATH = ROOT / "user_data" / ".smtp-monitor.env"
+DATA_DIR = pathlib.Path(os.environ.get("P5_DATA_DIR") or (ROOT / "user_data"))
+CONFIG_PATH = DATA_DIR / "config.turtle-p5.json"
+SMTP_ENV_PATH = DATA_DIR / ".smtp-monitor.env"
 
 
 def _resolve_python_exe() -> pathlib.Path:
@@ -79,6 +80,9 @@ def read_smtp_info() -> dict[str, Any]:
                 continue
             k, v = line.split("=", 1)
             cfg[k.strip()] = v.strip()
+    for key in ("SMTP_HOST", "SMTP_PORT", "SMTP_USER", "SMTP_PASS", "MAIL_TO"):
+        if os.environ.get(key):
+            cfg[key] = os.environ[key]
     return {
         "configured": bool(cfg.get("SMTP_USER") and cfg.get("SMTP_PASS") and cfg.get("MAIL_TO")),
         "smtp_host": cfg.get("SMTP_HOST", ""),

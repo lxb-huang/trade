@@ -1,14 +1,46 @@
-FROM rust:1.82-bookworm AS rust-build
+# Stage 1: 编译 Linux 原生 Rust 信号引擎 librust_quant.so（Debian Bookworm glibc 2.36）
+FROM rust:1.88-slim-bookworm AS rust-builder
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
-COPY src/ src/
-RUN cargo build --release --locked
+COPY src ./src
+RUN cargo build --release --locked \
+    && ls -lh target/release/librust_quant.so
 
-FROM freqtradeorg/freqtrade:2026.11
-COPY --from=rust-build /build/target/release/librust_quant.so /opt/rust-quant/librust_quant.so
-COPY --from=rust-build /build/target/release/validate /opt/rust-quant/validate
-COPY --from=rust-build /build/target/release/validate_daily /opt/rust-quant/validate_daily
-COPY scripts/run_validation.py scripts/run_futures_validation.py scripts/import_gate_candles.py /opt/rust-quant/
-ENV RUST_QUANT_LIB=/opt/rust-quant/librust_quant.so
-ENV RUST_QUANT_VALIDATOR=/opt/rust-quant/validate
-ENV RUST_QUANT_DAILY_VALIDATOR=/opt/rust-quant/validate_daily
+# Stage 2: 构建 Vue 3 + TypeScript 60fps 实时控制台前端
+FROM node:20-slim AS frontend-builder
+WORKDIR /frontend
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci
+COPY frontend ./
+RUN npm run build \
+    && ls -lh dist/index.html dist/assets/
+
+# Stage 3: 统一运行时镜像（Freqtrade + PostgreSQL psycopg v3 + FastAPI + Rust .so + Vue dist）
+FROM python:3.12-slim-bookworm AS runtime
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONUTF8=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PYTHONPATH=/app
+
+WORKDIR /app
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN pip install --upgrade pip wheel \
+    && pip install --prefer-binary "freqtrade>=2026.1,<2027.0" "psycopg[binary]>=3.2,<4.0"
+
+COPY web ./web
+COPY scripts ./scripts
+COPY user_data/strategies ./user_data/strategies
+COPY user_data/config.turtle-p5.json ./user_data/config.turtle-p5.json
+COPY deploy/k8s/entrypoint.sh /usr/local/bin/p5-entrypoint.sh
+COPY --from=rust-builder /build/target/release/librust_quant.so ./target/release/librust_quant.so
+COPY --from=frontend-builder /frontend/dist ./frontend/dist
+
+RUN chmod +x /usr/local/bin/p5-entrypoint.sh \
+    && mkdir -p /app/user_data/logs /app/shared/logs
+
+ENTRYPOINT ["/usr/local/bin/p5-entrypoint.sh"]
+CMD ["python", "/app/scripts/run_dashboard.py", "--host", "0.0.0.0", "--port", "8080"]

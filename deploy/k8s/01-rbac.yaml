@@ -1,0 +1,32 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: p5-app-sa
+  namespace: p5-quant
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: p5-app-role
+  namespace: p5-quant
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: p5-app-rolebinding
+  namespace: p5-quant
+subjects:
+  - kind: ServiceAccount
+    name: p5-app-sa
+    namespace: p5-quant
+roleRef:
+  kind: Role
+  name: p5-app-role
+  apiGroup: rbac.authorization.k8s.io

@@ -17,8 +17,9 @@ from typing import Any
 from fastapi import Cookie, HTTPException, Request, status
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-AUTH_FILE = ROOT / "user_data" / ".dashboard-auth.json"
-AUDIT_FILE = ROOT / "user_data" / ".dashboard-audit.jsonl"
+DATA_DIR = pathlib.Path(os.environ.get("P5_DATA_DIR") or (ROOT / "user_data"))
+AUTH_FILE = DATA_DIR / ".dashboard-auth.json"
+AUDIT_FILE = DATA_DIR / ".dashboard-audit.jsonl"
 COOKIE_NAME = "p5_dashboard_session"
 SESSION_TTL_SECONDS = 24 * 3600
 MAX_LOGIN_FAILS = 10

@@ -139,6 +139,20 @@ class WebDashboardTest(unittest.TestCase):
                 "ch_low_exit": 42000.0,
             }
         }
+        # 验证通过 SQLAlchemy 通用读取路径（PostgreSQL / SQLite 统一逻辑）也能精确计算浮盈
+        from web.services.trade_service import _read_sqlalchemy_rows, _sa_engines
+
+        sa_url = f"sqlite:///{db_file.as_posix()}"
+        try:
+            rows, order_cnt = _read_sqlalchemy_rows(sa_url)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(order_cnt, 1)
+            self.assertEqual(rows[0]["pair"], "BTC/USDT:USDT")
+        finally:
+            eng = _sa_engines.pop(sa_url, None)
+            if eng is not None:
+                eng.dispose()
+
         snap = get_portfolio_snapshot(market, db_path=db_file)
         self.assertEqual(snap["open_count"], 1)
         pos = snap["open_positions"][0]
