@@ -49,8 +49,7 @@ spec:
             - "8080"
           ports:
             - containerPort: 8080
-              hostIP: 127.0.0.1
-              hostPort: 8080
+              hostPort: 80
               name: http
           env:
             - name: P5_DATA_DIR

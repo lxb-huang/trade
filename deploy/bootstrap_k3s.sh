@@ -8,6 +8,7 @@ SECRET_SRC_DIR="/opt/trade/user_data"
 echo "=== [1/5] 配置 UFW 放行 K3s Pod/Service 内网网段（绝不放行公网 8080/5432） ==="
 if command -v ufw >/dev/null 2>&1; then
   ufw allow OpenSSH || ufw allow 22/tcp
+  ufw allow 80/tcp
   ufw allow from 10.42.0.0/16 to any
   ufw allow from 10.43.0.0/16 to any
   ufw allow in on cni0 || true
