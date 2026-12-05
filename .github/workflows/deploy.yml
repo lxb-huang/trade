@@ -18,8 +18,8 @@ concurrency:
 
 jobs:
   ci-build:
-    name: Test & Build Linux Artifacts (Ubuntu 24.04)
-    runs-on: ubuntu-24.04
+    name: Test & Build Linux Artifacts (Ubuntu 26.04)
+    runs-on: ubuntu-26.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -59,10 +59,10 @@ jobs:
           npm run build
           ls -lh dist/index.html dist/assets/
 
-      - name: Setup Python 3.12
+      - name: Setup Python 3.14
         uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: "3.14"
           cache: "pip"
 
       - name: Install Python test runtime & run all unit tests
@@ -85,7 +85,7 @@ jobs:
   deploy:
     name: Deploy to Cloud Server
     needs: ci-build
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - name: Check deploy secrets configured
         id: check
