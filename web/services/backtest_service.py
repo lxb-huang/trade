@@ -3,22 +3,39 @@
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 from typing import Any
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-P5_SUMMARY = ROOT / "target" / "turtle-p5-backtest" / "gate-20261203" / "summary.json"
-BENCHMARK_SUMMARY = ROOT / "target" / "candle-turtle-portfolio" / "proposals-benchmark" / "benchmark_summary.json"
-P0_SUMMARY = ROOT / "target" / "candle-turtle-portfolio" / "gate-20261203" / "summary.json"
+P5_REL = pathlib.Path("turtle-p5-backtest") / "gate-20261203" / "summary.json"
+BENCHMARK_REL = pathlib.Path("candle-turtle-portfolio") / "proposals-benchmark" / "benchmark_summary.json"
+P0_REL = pathlib.Path("candle-turtle-portfolio") / "gate-20261203" / "summary.json"
+
+P5_SUMMARY = ROOT / "target" / P5_REL
+BENCHMARK_SUMMARY = ROOT / "target" / BENCHMARK_REL
+P0_SUMMARY = ROOT / "target" / P0_REL
 
 
-def _load_json(path: pathlib.Path) -> dict[str, Any] | None:
-    if not path.exists():
-        return None
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return None
+def _candidate_paths(rel: pathlib.Path) -> list[pathlib.Path]:
+    paths: list[pathlib.Path] = []
+    data_dir = os.environ.get("P5_DATA_DIR", "").strip()
+    if data_dir:
+        paths.append(pathlib.Path(data_dir) / "backtest_reports" / rel)
+    paths.append(ROOT / "target" / rel)
+    paths.append(ROOT / "user_data" / "backtest_reports" / rel)
+    return paths
+
+
+def _load_first_json(rel: pathlib.Path) -> dict[str, Any] | None:
+    for path in _candidate_paths(rel):
+        if not path.exists():
+            continue
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+    return None
 
 
 PROPOSAL_LABELS = {
@@ -33,9 +50,9 @@ PROPOSAL_LABELS = {
 
 
 def get_backtest_reports() -> dict[str, Any]:
-    p5 = _load_json(P5_SUMMARY)
-    bench = _load_json(BENCHMARK_SUMMARY)
-    p0 = _load_json(P0_SUMMARY)
+    p5 = _load_first_json(P5_REL)
+    bench = _load_first_json(BENCHMARK_REL)
+    p0 = _load_first_json(P0_REL)
 
     comparison_rows = []
     if bench:

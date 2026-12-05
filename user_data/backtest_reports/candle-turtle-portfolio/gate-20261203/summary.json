@@ -1,0 +1,516 @@
+{
+  "selected_structure": {
+    "name": "CandleTurtleE330X120M125L3C1P2",
+    "channel_entry_period": 330,
+    "channel_exit_period": 120,
+    "confirmation_mode": 1,
+    "portfolio_cap": 2,
+    "margin_fraction": 0.125,
+    "research_leverage": 3,
+    "window_utc": [
+      "20260101",
+      "20260801"
+    ],
+    "fee_each_side": 0.00075,
+    "starting_balance_usdt": 1000,
+    "final_balance_usdt": 1012.75639622,
+    "net_usdt": 12.756396220000056,
+    "net_return_pct": 1.2756396220000057,
+    "trades": 7,
+    "long_trades": 5,
+    "win_rate_pct": 28.57142857142857,
+    "profit_factor": 1.2847211552082498,
+    "relative_drawdown_pct": 6.848350131639279,
+    "closed_drawdown_pct": 3.4569713389862513,
+    "sampled_wallet_drawdown_pct": 6.848350131639279,
+    "forced_exits": 0,
+    "liquidations": 0,
+    "realized_margin_min_usdt": 122.47286,
+    "realized_margin_max_usdt": 124.35344,
+    "trading_fees_usdt": 3.8185471875,
+    "funding_fees_usdt": -0.01702659795999999,
+    "peak_positions": 1,
+    "second_entries": 0,
+    "third_entries": 0,
+    "two_position_episodes": 0,
+    "three_position_episodes": 0,
+    "hours_at_least_two": 0.0,
+    "hours_at_least_three": 0.0,
+    "first_two_positions_utc": null,
+    "first_three_positions_utc": null,
+    "per_pair": [
+      {
+        "pair": "BTC/USDT:USDT",
+        "trades": 6,
+        "net_usdt": 6.825624660000004
+      },
+      {
+        "pair": "SOL/USDT:USDT",
+        "trades": 1,
+        "net_usdt": 5.93077156
+      },
+      {
+        "pair": "ETH/USDT:USDT",
+        "trades": 0,
+        "net_usdt": 0.0
+      }
+    ],
+    "monthly_closed_pnl": [
+      {
+        "month": "2026-01",
+        "trades": 1,
+        "net_usdt": -8.75114059
+      },
+      {
+        "month": "2026-02",
+        "trades": 0,
+        "net_usdt": 0.0
+      },
+      {
+        "month": "2026-03",
+        "trades": 1,
+        "net_usdt": 51.62874514
+      },
+      {
+        "month": "2026-04",
+        "trades": 2,
+        "net_usdt": -20.3881048
+      },
+      {
+        "month": "2026-05",
+        "trades": 2,
+        "net_usdt": -15.66387509
+      },
+      {
+        "month": "2026-06",
+        "trades": 0,
+        "net_usdt": 0.0
+      },
+      {
+        "month": "2026-07",
+        "trades": 1,
+        "net_usdt": 5.93077156
+      }
+    ]
+  },
+  "development_winner": {
+    "name": "CandleTurtleE330X120M150L8C1P2",
+    "channel_entry_period": 330,
+    "channel_exit_period": 120,
+    "confirmation_mode": 1,
+    "portfolio_cap": 2,
+    "margin_fraction": 0.15,
+    "research_leverage": 8,
+    "window_utc": [
+      "20260101",
+      "20260801"
+    ],
+    "fee_each_side": 0.00075,
+    "starting_balance_usdt": 1000,
+    "final_balance_usdt": 1040.97383227,
+    "net_usdt": 40.97383227,
+    "net_return_pct": 4.097383227,
+    "trades": 7,
+    "long_trades": 5,
+    "win_rate_pct": 28.57142857142857,
+    "profit_factor": 1.2834268209987514,
+    "relative_drawdown_pct": 18.786101884120832,
+    "closed_drawdown_pct": 10.195919524259006,
+    "sampled_wallet_drawdown_pct": 18.786101884120832,
+    "forced_exits": 0,
+    "liquidations": 0,
+    "realized_margin_min_usdt": 149.48182875,
+    "realized_margin_max_usdt": 149.891,
+    "trading_fees_usdt": 12.3267628725,
+    "funding_fees_usdt": -0.06845487093999968,
+    "peak_positions": 1,
+    "second_entries": 0,
+    "third_entries": 0,
+    "two_position_episodes": 0,
+    "three_position_episodes": 0,
+    "hours_at_least_two": 0.0,
+    "hours_at_least_three": 0.0,
+    "first_two_positions_utc": null,
+    "first_three_positions_utc": null,
+    "per_pair": [
+      {
+        "pair": "BTC/USDT:USDT",
+        "trades": 6,
+        "net_usdt": 21.793464660000033
+      },
+      {
+        "pair": "SOL/USDT:USDT",
+        "trades": 1,
+        "net_usdt": 19.18036761
+      },
+      {
+        "pair": "ETH/USDT:USDT",
+        "trades": 0,
+        "net_usdt": 0.0
+      }
+    ],
+    "monthly_closed_pnl": [
+      {
+        "month": "2026-01",
+        "trades": 1,
+        "net_usdt": -28.55635349
+      },
+      {
+        "month": "2026-02",
+        "trades": 0,
+        "net_usdt": 0.0
+      },
+      {
+        "month": "2026-03",
+        "trades": 1,
+        "net_usdt": 166.35928989
+      },
+      {
+        "month": "2026-04",
+        "trades": 2,
+        "net_usdt": -65.45620358
+      },
+      {
+        "month": "2026-05",
+        "trades": 2,
+        "net_usdt": -50.55326816
+      },
+      {
+        "month": "2026-06",
+        "trades": 0,
+        "net_usdt": 0.0
+      },
+      {
+        "month": "2026-07",
+        "trades": 1,
+        "net_usdt": 19.18036761
+      }
+    ]
+  },
+  "development_best_unconfirmed": {
+    "name": "CandleTurtleE120X60M125L3C0P3",
+    "channel_entry_period": 120,
+    "channel_exit_period": 60,
+    "confirmation_mode": 0,
+    "portfolio_cap": 3,
+    "margin_fraction": 0.125,
+    "research_leverage": 3,
+    "window_utc": [
+      "20260101",
+      "20260801"
+    ],
+    "fee_each_side": 0.00075,
+    "starting_balance_usdt": 1000,
+    "final_balance_usdt": 1024.53963192,
+    "net_usdt": 24.53963191999992,
+    "net_return_pct": 2.453963191999992,
+    "trades": 14,
+    "long_trades": 9,
+    "win_rate_pct": 21.428571428571427,
+    "profit_factor": 1.1891310941374642,
+    "relative_drawdown_pct": 8.921520972907182,
+    "closed_drawdown_pct": 5.35214630539521,
+    "sampled_wallet_drawdown_pct": 8.921520972907182,
+    "forced_exits": 0,
+    "liquidations": 0,
+    "realized_margin_min_usdt": 122.725,
+    "realized_margin_max_usdt": 124.63766667,
+    "trading_fees_usdt": 7.682700487500001,
+    "funding_fees_usdt": 1.4216423844880002,
+    "peak_positions": 1,
+    "second_entries": 0,
+    "third_entries": 0,
+    "two_position_episodes": 0,
+    "three_position_episodes": 0,
+    "hours_at_least_two": 0.0,
+    "hours_at_least_three": 0.0,
+    "first_two_positions_utc": null,
+    "first_three_positions_utc": null,
+    "per_pair": [
+      {
+        "pair": "ETH/USDT:USDT",
+        "trades": 4,
+        "net_usdt": 30.99685636000001
+      },
+      {
+        "pair": "BTC/USDT:USDT",
+        "trades": 8,
+        "net_usdt": 22.969342390000005
+      },
+      {
+        "pair": "SOL/USDT:USDT",
+        "trades": 2,
+        "net_usdt": -29.42656683
+      }
+    ],
+    "monthly_closed_pnl": [
+      {
+        "month": "2026-01",
+        "trades": 4,
+        "net_usdt": -37.68579388
+      },
+      {
+        "month": "2026-02",
+        "trades": 0,
+        "net_usdt": 0.0
+      },
+      {
+        "month": "2026-03",
+        "trades": 3,
+        "net_usdt": 29.49005993
+      },
+      {
+        "month": "2026-04",
+        "trades": 2,
+        "net_usdt": -23.73683514
+      },
+      {
+        "month": "2026-05",
+        "trades": 1,
+        "net_usdt": 20.46095027
+      },
+      {
+        "month": "2026-06",
+        "trades": 1,
+        "net_usdt": 73.33251078
+      },
+      {
+        "month": "2026-07",
+        "trades": 3,
+        "net_usdt": -37.32126004
+      }
+    ]
+  },
+  "development_channel_unconfirmed": {
+    "name": "CandleTurtleE330X120M125L3C0P3",
+    "channel_entry_period": 330,
+    "channel_exit_period": 120,
+    "confirmation_mode": 0,
+    "portfolio_cap": 3,
+    "margin_fraction": 0.125,
+    "research_leverage": 3,
+    "window_utc": [
+      "20260101",
+      "20260801"
+    ],
+    "fee_each_side": 0.00075,
+    "starting_balance_usdt": 1000,
+    "final_balance_usdt": 1023.73429946,
+    "net_usdt": 23.73429945999999,
+    "net_return_pct": 2.373429945999999,
+    "trades": 8,
+    "long_trades": 5,
+    "win_rate_pct": 25.0,
+    "profit_factor": 1.4144818053396202,
+    "relative_drawdown_pct": 7.788424981060818,
+    "closed_drawdown_pct": 4.633605811706345,
+    "sampled_wallet_drawdown_pct": 7.788424981060818,
+    "forced_exits": 0,
+    "liquidations": 0,
+    "realized_margin_min_usdt": 123.06334,
+    "realized_margin_max_usdt": 124.9992,
+    "trading_fees_usdt": 4.38253512,
+    "funding_fees_usdt": 1.838034570179,
+    "peak_positions": 1,
+    "second_entries": 0,
+    "third_entries": 0,
+    "two_position_episodes": 0,
+    "three_position_episodes": 0,
+    "hours_at_least_two": 0.0,
+    "hours_at_least_three": 0.0,
+    "first_two_positions_utc": null,
+    "first_three_positions_utc": null,
+    "per_pair": [
+      {
+        "pair": "BTC/USDT:USDT",
+        "trades": 7,
+        "net_usdt": 36.22544345000001
+      },
+      {
+        "pair": "SOL/USDT:USDT",
+        "trades": 0,
+        "net_usdt": 0.0
+      },
+      {
+        "pair": "ETH/USDT:USDT",
+        "trades": 1,
+        "net_usdt": -12.49114399
+      }
+    ],
+    "monthly_closed_pnl": [
+      {
+        "month": "2026-01",
+        "trades": 1,
+        "net_usdt": -8.71946076
+      },
+      {
+        "month": "2026-02",
+        "trades": 0,
+        "net_usdt": 0.0
+      },
+      {
+        "month": "2026-03",
+        "trades": 1,
+        "net_usdt": 56.35117249
+      },
+      {
+        "month": "2026-04",
+        "trades": 2,
+        "net_usdt": -20.3881048
+      },
+      {
+        "month": "2026-05",
+        "trades": 3,
+        "net_usdt": -28.15501908
+      },
+      {
+        "month": "2026-06",
+        "trades": 0,
+        "net_usdt": 0.0
+      },
+      {
+        "month": "2026-07",
+        "trades": 1,
+        "net_usdt": 24.64571161
+      }
+    ]
+  },
+  "holdout": {
+    "name": "CandleTurtleE330X120M150L8C1P2",
+    "channel_entry_period": 330,
+    "channel_exit_period": 120,
+    "confirmation_mode": 1,
+    "portfolio_cap": 2,
+    "margin_fraction": 0.15,
+    "research_leverage": 8,
+    "window_utc": [
+      "20260801",
+      "20261201"
+    ],
+    "fee_each_side": 0.00075,
+    "starting_balance_usdt": 1000,
+    "final_balance_usdt": 1507.14445801,
+    "net_usdt": 507.1444580100001,
+    "net_return_pct": 50.71444580100001,
+    "trades": 2,
+    "long_trades": 1,
+    "win_rate_pct": 100.0,
+    "profit_factor": 0.0,
+    "relative_drawdown_pct": 15.935483861753386,
+    "closed_drawdown_pct": 0.0,
+    "sampled_wallet_drawdown_pct": 15.935483861753386,
+    "forced_exits": 1,
+    "liquidations": 0,
+    "realized_margin_min_usdt": 149.359375,
+    "realized_margin_max_usdt": 149.79396875,
+    "trading_fees_usdt": 3.5035933125000005,
+    "funding_fees_usdt": -6.606198675249999,
+    "peak_positions": 1,
+    "second_entries": 0,
+    "third_entries": 0,
+    "two_position_episodes": 0,
+    "three_position_episodes": 0,
+    "hours_at_least_two": 0.0,
+    "hours_at_least_three": 0.0,
+    "first_two_positions_utc": null,
+    "first_three_positions_utc": null,
+    "per_pair": [
+      {
+        "pair": "SOL/USDT:USDT",
+        "trades": 1,
+        "net_usdt": 316.60665504
+      },
+      {
+        "pair": "ETH/USDT:USDT",
+        "trades": 1,
+        "net_usdt": 190.53780297
+      },
+      {
+        "pair": "BTC/USDT:USDT",
+        "trades": 0,
+        "net_usdt": 0.0
+      }
+    ],
+    "monthly_closed_pnl": [
+      {
+        "month": "2026-10",
+        "trades": 1,
+        "net_usdt": 190.53780297
+      },
+      {
+        "month": "2026-11",
+        "trades": 1,
+        "net_usdt": 316.60665504
+      }
+    ]
+  },
+  "holdout_stress": {
+    "name": "CandleTurtleE330X120M150L8C1P2",
+    "channel_entry_period": 330,
+    "channel_exit_period": 120,
+    "confirmation_mode": 1,
+    "portfolio_cap": 2,
+    "margin_fraction": 0.15,
+    "research_leverage": 8,
+    "window_utc": [
+      "20260801",
+      "20261201"
+    ],
+    "fee_each_side": 0.001,
+    "starting_balance_usdt": 1000,
+    "final_balance_usdt": 1505.97659358,
+    "net_usdt": 505.9765935800001,
+    "net_return_pct": 50.597659358000016,
+    "trades": 2,
+    "long_trades": 1,
+    "win_rate_pct": 100.0,
+    "profit_factor": 0.0,
+    "relative_drawdown_pct": 15.983373891297187,
+    "closed_drawdown_pct": 0.0,
+    "sampled_wallet_drawdown_pct": 15.983373891297187,
+    "forced_exits": 1,
+    "liquidations": 0,
+    "realized_margin_min_usdt": 149.359375,
+    "realized_margin_max_usdt": 149.79396875,
+    "trading_fees_usdt": 4.67145775,
+    "funding_fees_usdt": -6.606198675249999,
+    "peak_positions": 1,
+    "second_entries": 0,
+    "third_entries": 0,
+    "two_position_episodes": 0,
+    "three_position_episodes": 0,
+    "hours_at_least_two": 0.0,
+    "hours_at_least_three": 0.0,
+    "first_two_positions_utc": null,
+    "first_three_positions_utc": null,
+    "per_pair": [
+      {
+        "pair": "SOL/USDT:USDT",
+        "trades": 1,
+        "net_usdt": 316.08824879
+      },
+      {
+        "pair": "ETH/USDT:USDT",
+        "trades": 1,
+        "net_usdt": 189.88834479
+      },
+      {
+        "pair": "BTC/USDT:USDT",
+        "trades": 0,
+        "net_usdt": 0.0
+      }
+    ],
+    "monthly_closed_pnl": [
+      {
+        "month": "2026-10",
+        "trades": 1,
+        "net_usdt": 189.88834479
+      },
+      {
+        "month": "2026-11",
+        "trades": 1,
+        "net_usdt": 316.08824879
+      }
+    ]
+  }
+}

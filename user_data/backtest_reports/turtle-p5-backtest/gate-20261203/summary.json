@@ -1,0 +1,369 @@
+{
+  "development": {
+    "strategy": "RustTurtlePortfolioP5",
+    "window_utc": [
+      "20260101",
+      "20260801"
+    ],
+    "fee_each_side": 0.00075,
+    "starting_balance_usdt": 1000.0,
+    "final_balance_usdt": 1401.31427218,
+    "net_usdt": 401.31427218,
+    "net_return_pct": 40.131427218,
+    "window_end_trade_price_net_usdt": 401.31427218,
+    "window_end_trade_price_return_pct": 40.131427218,
+    "window_end_mark_price_net_usdt": 401.31427218,
+    "trades": 14,
+    "wins": 6,
+    "losses": 8,
+    "win_rate_pct": 42.857142857142854,
+    "profit_factor": 2.3411507900506012,
+    "relative_drawdown_pct": 30.138640034025745,
+    "closed_drawdown_pct": 19.05955188004878,
+    "sampled_wallet_drawdown_pct": 30.138640034025745,
+    "forced_exits": 0,
+    "trading_fees_usdt": 24.347631795,
+    "funding_fees_usdt": -2.7120960451409997,
+    "peak_positions": 3,
+    "second_entries": 4,
+    "third_entries": 2,
+    "hours_at_least_two": 972.0,
+    "hours_at_least_three": 936.0,
+    "per_pair": [
+      {
+        "pair": "SOL/USDT:USDT",
+        "trades": 3,
+        "net_usdt": 191.47522306999997,
+        "win_rate_pct": 66.66666666666666
+      },
+      {
+        "pair": "ETH/USDT:USDT",
+        "trades": 4,
+        "net_usdt": 161.97972356,
+        "win_rate_pct": 50.0
+      },
+      {
+        "pair": "BTC/USDT:USDT",
+        "trades": 7,
+        "net_usdt": 47.859325550000015,
+        "win_rate_pct": 28.57142857142857
+      }
+    ],
+    "monthly_closed_pnl": [
+      {
+        "month": "2026-01",
+        "trades": 1,
+        "net_usdt": -27.9469896
+      },
+      {
+        "month": "2026-02",
+        "trades": 2,
+        "net_usdt": 297.61282445
+      },
+      {
+        "month": "2026-03",
+        "trades": 1,
+        "net_usdt": 153.68501588
+      },
+      {
+        "month": "2026-04",
+        "trades": 3,
+        "net_usdt": -130.20245556
+      },
+      {
+        "month": "2026-05",
+        "trades": 4,
+        "net_usdt": -141.08183827
+      },
+      {
+        "month": "2026-06",
+        "trades": 3,
+        "net_usdt": 249.24771528
+      }
+    ]
+  },
+  "holdout": {
+    "strategy": "RustTurtlePortfolioP5",
+    "window_utc": [
+      "20260801",
+      "20261201"
+    ],
+    "fee_each_side": 0.00075,
+    "starting_balance_usdt": 1000.0,
+    "final_balance_usdt": 2421.08073069,
+    "net_usdt": 1421.08073069,
+    "net_return_pct": 142.10807306900003,
+    "window_end_trade_price_net_usdt": 1332.43409554,
+    "window_end_trade_price_return_pct": 133.243409554,
+    "window_end_mark_price_net_usdt": 1332.48916180875,
+    "trades": 9,
+    "wins": 6,
+    "losses": 3,
+    "win_rate_pct": 66.66666666666666,
+    "profit_factor": 11.8786224344477,
+    "relative_drawdown_pct": 16.929687031148998,
+    "closed_drawdown_pct": 6.080881963931665,
+    "sampled_wallet_drawdown_pct": 16.929687031148998,
+    "forced_exits": 3,
+    "trading_fees_usdt": 16.355306295000002,
+    "funding_fees_usdt": -5.500503021551,
+    "peak_positions": 3,
+    "second_entries": 3,
+    "third_entries": 3,
+    "hours_at_least_two": 1846.0,
+    "hours_at_least_three": 860.0,
+    "per_pair": [
+      {
+        "pair": "BTC/USDT:USDT",
+        "trades": 2,
+        "net_usdt": 564.6587595599999,
+        "win_rate_pct": 100.0
+      },
+      {
+        "pair": "SOL/USDT:USDT",
+        "trades": 2,
+        "net_usdt": 502.35054491000005,
+        "win_rate_pct": 100.0
+      },
+      {
+        "pair": "ETH/USDT:USDT",
+        "trades": 5,
+        "net_usdt": 354.07142622,
+        "win_rate_pct": 40.0
+      }
+    ],
+    "monthly_closed_pnl": [
+      {
+        "month": "2026-09",
+        "trades": 2,
+        "net_usdt": 129.1943705
+      },
+      {
+        "month": "2026-10",
+        "trades": 3,
+        "net_usdt": 364.87526254
+      },
+      {
+        "month": "2026-11",
+        "trades": 4,
+        "net_usdt": 927.01109765
+      }
+    ]
+  },
+  "full_2026": {
+    "strategy": "RustTurtlePortfolioP5",
+    "window_utc": [
+      "20260101",
+      "20261201"
+    ],
+    "fee_each_side": 0.00075,
+    "starting_balance_usdt": 1000.0,
+    "final_balance_usdt": 3397.90550144,
+    "net_usdt": 2397.90550144,
+    "net_return_pct": 239.79055014399998,
+    "window_end_trade_price_net_usdt": 2273.4119512525,
+    "window_end_trade_price_return_pct": 227.34119512524998,
+    "window_end_mark_price_net_usdt": 2273.4895894375,
+    "trades": 23,
+    "wins": 12,
+    "losses": 11,
+    "win_rate_pct": 52.17391304347826,
+    "profit_factor": 5.970009202898231,
+    "relative_drawdown_pct": 30.138640034025745,
+    "closed_drawdown_pct": 19.05955188004878,
+    "sampled_wallet_drawdown_pct": 30.138640034025745,
+    "forced_exits": 3,
+    "trading_fees_usdt": 47.303604292500005,
+    "funding_fees_usdt": -10.420584287161,
+    "peak_positions": 3,
+    "second_entries": 7,
+    "third_entries": 5,
+    "hours_at_least_two": 2818.0,
+    "hours_at_least_three": 1796.0,
+    "per_pair": [
+      {
+        "pair": "SOL/USDT:USDT",
+        "trades": 5,
+        "net_usdt": 899.699038,
+        "win_rate_pct": 80.0
+      },
+      {
+        "pair": "BTC/USDT:USDT",
+        "trades": 9,
+        "net_usdt": 839.89529824,
+        "win_rate_pct": 44.44444444444444
+      },
+      {
+        "pair": "ETH/USDT:USDT",
+        "trades": 9,
+        "net_usdt": 658.3111652,
+        "win_rate_pct": 44.44444444444444
+      }
+    ],
+    "monthly_closed_pnl": [
+      {
+        "month": "2026-01",
+        "trades": 1,
+        "net_usdt": -27.9469896
+      },
+      {
+        "month": "2026-02",
+        "trades": 2,
+        "net_usdt": 297.61282445
+      },
+      {
+        "month": "2026-03",
+        "trades": 1,
+        "net_usdt": 153.68501588
+      },
+      {
+        "month": "2026-04",
+        "trades": 3,
+        "net_usdt": -130.20245556
+      },
+      {
+        "month": "2026-05",
+        "trades": 4,
+        "net_usdt": -141.08183827
+      },
+      {
+        "month": "2026-06",
+        "trades": 3,
+        "net_usdt": 249.24771528
+      },
+      {
+        "month": "2026-07",
+        "trades": 0,
+        "net_usdt": 0.0
+      },
+      {
+        "month": "2026-08",
+        "trades": 0,
+        "net_usdt": 0.0
+      },
+      {
+        "month": "2026-09",
+        "trades": 2,
+        "net_usdt": 180.98101809
+      },
+      {
+        "month": "2026-10",
+        "trades": 3,
+        "net_usdt": 513.58358805
+      },
+      {
+        "month": "2026-11",
+        "trades": 4,
+        "net_usdt": 1302.02662312
+      }
+    ]
+  },
+  "full_2026_stress": {
+    "strategy": "RustTurtlePortfolioP5",
+    "window_utc": [
+      "20260101",
+      "20261201"
+    ],
+    "fee_each_side": 0.001,
+    "starting_balance_usdt": 1000.0,
+    "final_balance_usdt": 3361.90495124,
+    "net_usdt": 2361.90495124,
+    "net_return_pct": 236.19049512400002,
+    "window_end_trade_price_net_usdt": 2238.61795741,
+    "window_end_trade_price_return_pct": 223.86179574100004,
+    "window_end_mark_price_net_usdt": 2238.694416793,
+    "trades": 23,
+    "wins": 12,
+    "losses": 11,
+    "win_rate_pct": 52.17391304347826,
+    "profit_factor": 5.837657121924819,
+    "relative_drawdown_pct": 30.416897658708468,
+    "closed_drawdown_pct": 19.366498488409697,
+    "sampled_wallet_drawdown_pct": 30.416897658708468,
+    "forced_exits": 3,
+    "trading_fees_usdt": 62.710076279999996,
+    "funding_fees_usdt": -10.4055524943414,
+    "peak_positions": 3,
+    "second_entries": 7,
+    "third_entries": 5,
+    "hours_at_least_two": 2818.0,
+    "hours_at_least_three": 1796.0,
+    "per_pair": [
+      {
+        "pair": "SOL/USDT:USDT",
+        "trades": 5,
+        "net_usdt": 886.29536509,
+        "win_rate_pct": 80.0
+      },
+      {
+        "pair": "BTC/USDT:USDT",
+        "trades": 9,
+        "net_usdt": 827.215183,
+        "win_rate_pct": 44.44444444444444
+      },
+      {
+        "pair": "ETH/USDT:USDT",
+        "trades": 9,
+        "net_usdt": 648.39440315,
+        "win_rate_pct": 44.44444444444444
+      }
+    ],
+    "monthly_closed_pnl": [
+      {
+        "month": "2026-01",
+        "trades": 1,
+        "net_usdt": -28.53665648
+      },
+      {
+        "month": "2026-02",
+        "trades": 2,
+        "net_usdt": 297.03415231
+      },
+      {
+        "month": "2026-03",
+        "trades": 1,
+        "net_usdt": 153.21988088
+      },
+      {
+        "month": "2026-04",
+        "trades": 3,
+        "net_usdt": -132.13515864
+      },
+      {
+        "month": "2026-05",
+        "trades": 4,
+        "net_usdt": -143.20171563
+      },
+      {
+        "month": "2026-06",
+        "trades": 3,
+        "net_usdt": 246.71073124
+      },
+      {
+        "month": "2026-07",
+        "trades": 0,
+        "net_usdt": 0.0
+      },
+      {
+        "month": "2026-08",
+        "trades": 0,
+        "net_usdt": 0.0
+      },
+      {
+        "month": "2026-09",
+        "trades": 2,
+        "net_usdt": 178.52346974
+      },
+      {
+        "month": "2026-10",
+        "trades": 3,
+        "net_usdt": 504.80647386
+      },
+      {
+        "month": "2026-11",
+        "trades": 4,
+        "net_usdt": 1285.48377396
+      }
+    ]
+  }
+}

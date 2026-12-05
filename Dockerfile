@@ -35,6 +35,7 @@ COPY web ./web
 COPY scripts ./scripts
 COPY user_data/strategies ./user_data/strategies
 COPY user_data/config.turtle-p5.json ./user_data/config.turtle-p5.json
+COPY user_data/backtest_reports ./user_data/backtest_reports
 COPY deploy/k8s/entrypoint.sh /usr/local/bin/p5-entrypoint.sh
 COPY --from=rust-builder /build/target/release/librust_quant.so ./target/release/librust_quant.so
 COPY --from=frontend-builder /frontend/dist ./frontend/dist

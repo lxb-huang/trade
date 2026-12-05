@@ -218,6 +218,24 @@ class WebDashboardTest(unittest.TestCase):
         self.assertIn("estimated_equity", fast)
         self.assertIn("open_positions", fast)
 
+    def test_backtest_reports_fallback_and_pvc_override(self) -> None:
+        from web.services import backtest_service
+
+        # 默认可通过 user_data/backtest_reports 加载完整 P5 与 7 方案回测报表
+        reports = backtest_service.get_backtest_reports()
+        self.assertIsNotNone(reports["p5_windows"])
+        self.assertIsNotNone(reports["p0_baseline"])
+        self.assertEqual(len(reports["proposal_comparison"]), 7)
+
+        # 配置 P5_DATA_DIR 时优先读取共享 PVC 目录中的最新报表
+        pvc_dir = Path(self.tmp.name) / "shared"
+        p5_override = pvc_dir / "backtest_reports" / backtest_service.P5_REL
+        p5_override.parent.mkdir(parents=True, exist_ok=True)
+        p5_override.write_text(json.dumps({"marker": "pvc_override"}), encoding="utf-8")
+        with patch.dict(os.environ, {"P5_DATA_DIR": str(pvc_dir)}):
+            overridden = backtest_service.get_backtest_reports()
+            self.assertEqual(overridden["p5_windows"], {"marker": "pvc_override"})
+
 
 if __name__ == "__main__":
     unittest.main()
