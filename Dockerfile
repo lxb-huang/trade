@@ -1,10 +1,14 @@
-# Stage 1: 编译 Linux 原生 Rust 信号引擎 librust_quant.so（Debian Bookworm glibc 2.36）
+# Stage 1: 编译 Linux 原生 Rust 信号引擎 librust_quant.so 与独立极速 L2 订单簿引擎 p5-orderbook
 FROM rust:1.88-slim-bookworm AS rust-builder
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 RUN cargo build --release --locked \
     && ls -lh target/release/librust_quant.so
+COPY orderbook/Cargo.toml orderbook/Cargo.lock ./orderbook/
+COPY orderbook/src ./orderbook/src
+RUN cargo build --manifest-path orderbook/Cargo.toml --release --locked \
+    && ls -lh orderbook/target/release/p5-orderbook
 
 # Stage 2: 构建 Vue 3 + TypeScript 60fps 实时控制台前端
 FROM node:20-slim AS frontend-builder
@@ -38,9 +42,10 @@ COPY user_data/config.turtle-p5.json ./user_data/config.turtle-p5.json
 COPY user_data/backtest_reports ./user_data/backtest_reports
 COPY deploy/k8s/entrypoint.sh /usr/local/bin/p5-entrypoint.sh
 COPY --from=rust-builder /build/target/release/librust_quant.so ./target/release/librust_quant.so
+COPY --from=rust-builder /build/orderbook/target/release/p5-orderbook /usr/local/bin/p5-orderbook
 COPY --from=frontend-builder /frontend/dist ./frontend/dist
 
-RUN chmod +x /usr/local/bin/p5-entrypoint.sh \
+RUN chmod +x /usr/local/bin/p5-entrypoint.sh /usr/local/bin/p5-orderbook \
     && mkdir -p /app/user_data/logs /app/shared/logs
 
 ENTRYPOINT ["/usr/local/bin/p5-entrypoint.sh"]

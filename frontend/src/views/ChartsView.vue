@@ -70,8 +70,16 @@
         </div>
       </div>
 
-      <!-- TradingView Lightweight Charts 容器 -->
-      <div ref="chartEl" class="w-full h-[500px] rounded-lg overflow-hidden border border-slate-800 bg-[#0b101b]"></div>
+      <!-- TradingView K 线图 + 东京 Rust 极速 L2 订单簿并排终端布局 -->
+      <div class="grid grid-cols-1 xl:grid-cols-12 gap-4">
+        <div
+          ref="chartEl"
+          class="xl:col-span-8 w-full h-[500px] rounded-lg overflow-hidden border border-slate-800 bg-[#0b101b]"
+        ></div>
+        <div class="xl:col-span-4">
+          <OrderBookPanel :symbol="activeSymbol" />
+        </div>
+      </div>
     </div>
   </div>
 </template>
@@ -82,6 +90,7 @@ import { ColorType, createChart, LineStyle, type IChartApi, type ISeriesApi } fr
 import { ElMessage } from 'element-plus'
 import { api, formatNumber, formatSigned, type ChartPayload } from '../api/client'
 import { useDashboardStore } from '../stores/dashboard'
+import OrderBookPanel from '../components/OrderBookPanel.vue'
 
 const props = defineProps<{ initialSymbol?: string }>()
 const store = useDashboardStore()

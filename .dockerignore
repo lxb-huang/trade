@@ -2,6 +2,7 @@
 .venv/
 .cargo-cache/
 target/
+orderbook/target/
 frontend/node_modules/
 frontend/dist/
 frontend/.yarn/

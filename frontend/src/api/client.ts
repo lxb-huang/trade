@@ -241,6 +241,113 @@ export interface ChartPayload {
   position: OpenPosition | null
 }
 
+export interface OrderBookLevel {
+  price: number
+  size: number
+  base_qty: number
+  notional_usdt: number
+  cum_base: number
+  cum_usdt: number
+  depth_pct: number
+}
+
+export interface OrderBookSlippageEstimate {
+  side: 'buy' | 'sell' | string
+  target_notional_usdt: number
+  filled_usdt: number
+  filled_base: number
+  filled_contracts: number
+  vwap: number
+  best_price: number
+  worst_price: number
+  mid_price: number
+  slippage_vs_mid_bps: number
+  slippage_vs_best_bps: number
+  levels_consumed: number
+  fully_filled: boolean
+}
+
+export interface OrderBookLatencyMetrics {
+  last_oneway_ms: number | null
+  p50_oneway_ms: number | null
+  p99_oneway_ms: number | null
+  min_oneway_ms: number | null
+  last_apply_us: number
+  p99_apply_us: number
+  ws_rtt_ms: number | null
+  server_read_us: number
+  age_ms: number
+  updates_total: number
+  updates_per_sec: number
+  gap_resyncs: number
+  crossed_resyncs: number
+}
+
+export interface OrderBookSnapshot {
+  contract: string
+  symbol: string
+  pair: string
+  quanto_multiplier: number
+  levels_configured: number
+  depth_returned: number
+  synced: boolean
+  ws_connected: boolean
+  healthy: boolean
+  stale: boolean
+  stale_reason: string | null
+  last_update_id: number
+  exchange_ts_ms: number
+  local_rx_ms: number
+  best_bid: number
+  best_bid_size: number
+  best_ask: number
+  best_ask_size: number
+  mid_price: number
+  spread_abs: number
+  spread_bps: number
+  obi_5: number
+  obi_20: number
+  bid_depth_usdt_20: number
+  ask_depth_usdt_20: number
+  bids: OrderBookLevel[]
+  asks: OrderBookLevel[]
+  slippage_presets: OrderBookSlippageEstimate[]
+  latency: OrderBookLatencyMetrics
+}
+
+export interface OrderBookHealthResponse {
+  ok: boolean
+  available: boolean
+  engine: string
+  ws_connected: boolean
+  ws_rtt_ms?: number | null
+  levels_configured?: number
+  uptime_sec?: number
+  all_healthy: boolean
+  error?: string
+  contracts: Array<{
+    contract: string
+    symbol: string
+    synced: boolean
+    healthy: boolean
+    stale: boolean
+    best_bid: number
+    best_ask: number
+    spread_bps: number
+    obi_5: number
+    obi_20: number
+    bid_levels: number
+    ask_levels: number
+    age_ms: number
+    p50_oneway_ms: number | null
+    p99_oneway_ms: number | null
+    p99_apply_us: number
+    updates_per_sec: number
+    gap_resyncs: number
+    crossed_resyncs: number
+  }>
+}
+
 export interface ApiError extends Error {
   status?: number
 }
@@ -390,6 +497,17 @@ export const api = {
   overview: () => request<OverviewPayload>('/api/overview'),
   refreshMarket: () => request<{ ok: boolean; updated_at: string }>('/api/market/refresh', { method: 'POST' }),
   chart: (symbol: string) => request<ChartPayload>(`/api/charts/${encodeURIComponent(symbol)}`),
+  orderbookHealth: () => request<OrderBookHealthResponse>('/api/orderbooks/health'),
+  orderbook: (symbol: string, depth = 20) =>
+    request<OrderBookSnapshot>(`/api/orderbook/${encodeURIComponent(symbol)}?depth=${depth}`),
+  orderbookSlippage: (symbol: string, side: 'buy' | 'sell', notional: number) =>
+    request<{
+      contract: string
+      healthy: boolean
+      age_ms: number
+      server_read_us: number
+      estimate: OrderBookSlippageEstimate
+    }>(`/api/orderbook/${encodeURIComponent(symbol)}/slippage?side=${side}&notional=${notional}`),
   backtests: () => request<any>('/api/backtests'),
   backtestRuns: (params?: { strategy?: string; status?: string; keyword?: string; limit?: number }) => {
     const q = new URLSearchParams()

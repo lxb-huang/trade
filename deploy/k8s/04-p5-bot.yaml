@@ -49,6 +49,8 @@ spec:
           env:
             - name: P5_DATA_DIR
               value: /app/shared
+            - name: ORDERBOOK_ENGINE_URL
+              value: "http://p5-orderbook:9100"
             - name: P5_DB_URL
               valueFrom:
                 secretKeyRef:

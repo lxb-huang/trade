@@ -72,6 +72,35 @@
               {{ services.monitor.running ? `RUNNING (${services.monitor.pids[0]})` : '未启动' }}
             </span>
           </div>
+          <div
+            class="flex items-center justify-between"
+            :class="canViewCharts ? 'cursor-pointer hover:opacity-90' : ''"
+            @click="canViewCharts && $emit('inspect-chart', 'BTC')"
+          >
+            <span class="text-slate-300">Rust 订单簿</span>
+            <span
+              class="flex items-center gap-1.5 font-medium num-mono"
+              :class="
+                obHealth?.all_healthy
+                  ? 'text-emerald-400'
+                  : obHealth?.available
+                    ? 'text-amber-400'
+                    : 'text-slate-500'
+              "
+            >
+              <span
+                class="w-2 h-2 rounded-full"
+                :class="
+                  obHealth?.all_healthy
+                    ? 'bg-emerald-400 animate-pulse'
+                    : obHealth?.available
+                      ? 'bg-amber-400'
+                      : 'bg-slate-600'
+                "
+              ></span>
+              {{ obStatusText }}
+            </span>
+          </div>
         </div>
       </div>
     </div>
@@ -230,15 +259,17 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
-import { api, formatNumber, formatSigned } from '../api/client'
+import { api, formatNumber, formatSigned, type OrderBookHealthResponse } from '../api/client'
 import { useDashboardStore } from '../stores/dashboard'
 
 defineEmits<{ (e: 'inspect-chart', symbol: string): void }>()
 
 const store = useDashboardStore()
 const refreshing = ref(false)
+const obHealth = ref<OrderBookHealthResponse | null>(null)
+let obTimer: number | null = null
 const canRefreshMarket = computed(() => store.hasPermission('market:refresh'))
 const canViewCharts = computed(() => store.hasPermission('charts:view'))
 
@@ -246,6 +277,35 @@ const portfolio = computed(() => store.overview!.portfolio)
 const market = computed(() => store.overview!.market)
 const services = computed(() => store.overview!.services)
 const configSummary = computed(() => store.overview!.config_summary)
+
+const obStatusText = computed(() => {
+  if (!obHealth.value || !obHealth.value.available) return '未就绪'
+  const btc = obHealth.value.contracts.find((c) => c.symbol === 'BTC') || obHealth.value.contracts[0]
+  if (btc?.p50_oneway_ms !== null && btc?.p50_oneway_ms !== undefined) {
+    return `${btc.p50_oneway_ms.toFixed(1)}ms · ${obHealth.value.levels_configured || 50}档`
+  }
+  return obHealth.value.ws_connected ? '同步中' : '重连中'
+})
+
+async function loadOrderbookHealth() {
+  try {
+    obHealth.value = await api.orderbookHealth()
+  } catch {
+    // ignore transient poll failure
+  }
+}
+
+onMounted(() => {
+  loadOrderbookHealth()
+  obTimer = window.setInterval(loadOrderbookHealth, 10000)
+})
+
+onBeforeUnmount(() => {
+  if (obTimer !== null) {
+    window.clearInterval(obTimer)
+    obTimer = null
+  }
+})
 
 async function handleRefresh() {
   refreshing.value = true

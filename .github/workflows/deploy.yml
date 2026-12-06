@@ -43,13 +43,16 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+            orderbook/target/
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'orderbook/Cargo.lock') }}
           restore-keys: cargo-${{ runner.os }}-
 
-      - name: Run Rust unit tests & build librust_quant.so
+      - name: Run Rust unit tests & build librust_quant.so + p5-orderbook
         run: |
           cargo test --locked
           cargo build --release --locked
+          cargo test --manifest-path orderbook/Cargo.toml --locked
+          cargo build --manifest-path orderbook/Cargo.toml --release --locked
 
       - name: Setup Python 3.14
         uses: actions/setup-python@v5
@@ -136,6 +139,7 @@ jobs:
             echo "update_bot=true" >> "$GITHUB_OUTPUT"
             echo "update_monitor=true" >> "$GITHUB_OUTPUT"
             echo "update_dashboard=true" >> "$GITHUB_OUTPUT"
+            echo "update_orderbook=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           CHANGED=$(git diff --name-only HEAD~1 HEAD 2>/dev/null || echo "ALL")
@@ -155,6 +159,11 @@ jobs:
             echo "update_dashboard=true" >> "$GITHUB_OUTPUT"
           else
             echo "update_dashboard=false" >> "$GITHUB_OUTPUT"
+          fi
+          if echo "$CHANGED" | grep -qE '^(ALL|Dockerfile|orderbook/|deploy/k8s/07-p5-orderbook\.yaml)'; then
+            echo "update_orderbook=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "update_orderbook=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Configure SSH key
@@ -193,9 +202,10 @@ jobs:
           UPDATE_BOT: ${{ steps.diff.outputs.update_bot }}
           UPDATE_MONITOR: ${{ steps.diff.outputs.update_monitor }}
           UPDATE_DASHBOARD: ${{ steps.diff.outputs.update_dashboard }}
+          UPDATE_ORDERBOOK: ${{ steps.diff.outputs.update_orderbook }}
         run: |
           ssh -i ~/.ssh/deploy_key -p "${DEPLOY_PORT}" -o StrictHostKeyChecking=no "${DEPLOY_USER}@${DEPLOY_HOST}" \
-            "IMAGE_TAG='${IMAGE_TAG}' GHCR_USER='${GHCR_USER}' GHCR_TOKEN='${GHCR_TOKEN}' UPDATE_BOT='${UPDATE_BOT}' UPDATE_MONITOR='${UPDATE_MONITOR}' UPDATE_DASHBOARD='${UPDATE_DASHBOARD}' bash -s" <<'EOF'
+            "IMAGE_TAG='${IMAGE_TAG}' GHCR_USER='${GHCR_USER}' GHCR_TOKEN='${GHCR_TOKEN}' UPDATE_BOT='${UPDATE_BOT}' UPDATE_MONITOR='${UPDATE_MONITOR}' UPDATE_DASHBOARD='${UPDATE_DASHBOARD}' UPDATE_ORDERBOOK='${UPDATE_ORDERBOOK}' bash -s" <<'EOF'
           set -euo pipefail
           NS="p5-quant"
 
@@ -233,6 +243,7 @@ jobs:
             fi
           }
 
+          apply_and_update "07-p5-orderbook.yaml" "p5-orderbook" "${UPDATE_ORDERBOOK}"
           apply_and_update "04-p5-bot.yaml" "p5-bot" "${UPDATE_BOT}"
           apply_and_update "05-p5-monitor.yaml" "p5-monitor" "${UPDATE_MONITOR}"
           apply_and_update "06-p5-dashboard.yaml" "p5-dashboard" "${UPDATE_DASHBOARD}"
@@ -250,8 +261,10 @@ jobs:
 
           echo "=== K3s Pods Status ==="
           k3s kubectl -n "${NS}" get pods -o wide
-          echo "=== Dashboard Local Health Check ==="
+          echo "=== OrderBook & Dashboard Local Health Check ==="
           sleep 2
+          curl -fsS http://127.0.0.1:19100/health
+          echo ""
           curl -fsS http://127.0.0.1:18080/api/auth/me
           echo ""
           EOF

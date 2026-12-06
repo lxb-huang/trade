@@ -42,6 +42,14 @@ from web.services.config_service import (
     update_p5_params,
 )
 from web.services.market_service import PAIRS, market_service
+from web.services.orderbook_service import (
+    OrderBookEngineError,
+    build_upstream_ws_url,
+    close_orderbook_client,
+    fetch_orderbook_health,
+    fetch_orderbook_snapshot,
+    fetch_slippage_estimate,
+)
 from web.services.process_service import (
     get_cached_services_status,
     get_services_status,
@@ -94,6 +102,7 @@ async def lifespan(_: FastAPI):
             except asyncio.CancelledError:
                 pass
         await market_service.stop()
+        await close_orderbook_client()
 
 
 app = FastAPI(title="P5 海龟量化交易后台", version="2.0.0", lifespan=lifespan)
@@ -415,6 +424,42 @@ async def api_chart(symbol: str, _: dict = Depends(require_permission("charts:vi
     }
 
 
+@app.get("/api/orderbooks/health")
+async def api_orderbooks_health(user: dict = Depends(require_auth_user)):
+    if not (user_has_permission(user, "overview:view") or user_has_permission(user, "charts:view")):
+        raise HTTPException(status_code=403, detail="缺少盘口查看权限")
+    return await fetch_orderbook_health()
+
+
+@app.get("/api/orderbook/{symbol}")
+async def api_orderbook(
+    symbol: str,
+    depth: int = Query(default=20, ge=1, le=50),
+    user: dict = Depends(require_auth_user),
+):
+    if not (user_has_permission(user, "overview:view") or user_has_permission(user, "charts:view")):
+        raise HTTPException(status_code=403, detail="缺少盘口查看权限")
+    try:
+        return await fetch_orderbook_snapshot(symbol, depth=depth)
+    except OrderBookEngineError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+
+@app.get("/api/orderbook/{symbol}/slippage")
+async def api_orderbook_slippage(
+    symbol: str,
+    side: Literal["buy", "sell"] = Query(default="buy"),
+    notional: float = Query(default=5000.0, ge=10.0, le=50_000_000.0),
+    user: dict = Depends(require_auth_user),
+):
+    if not (user_has_permission(user, "overview:view") or user_has_permission(user, "charts:view")):
+        raise HTTPException(status_code=403, detail="缺少盘口查看权限")
+    try:
+        return await fetch_slippage_estimate(symbol, side=side, notional=notional)
+    except OrderBookEngineError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+
 @app.get("/api/backtests")
 async def api_backtests(_: dict = Depends(require_permission("backtest:view"))):
     reports = await asyncio.to_thread(get_backtest_reports)
@@ -693,6 +738,68 @@ async def ws_live(websocket: WebSocket):
         return
     finally:
         recv_task.cancel()
+
+
+@app.websocket("/ws/orderbook/{symbol}")
+async def ws_orderbook_proxy(websocket: WebSocket, symbol: str):
+    """鉴权后将独立 Rust p5-orderbook 引擎的多档实时盘口流透传给前端控制台。"""
+    import websockets
+
+    token = websocket.cookies.get(COOKIE_NAME)
+    user = auth_manager.verify_token_user(token)
+    if not user:
+        await websocket.close(code=4401)
+        return
+    if not (user_has_permission(user, "overview:view") or user_has_permission(user, "charts:view")):
+        await websocket.close(code=4403)
+        return
+    await websocket.accept()
+
+    try:
+        depth = int(websocket.query_params.get("depth", "20"))
+    except ValueError:
+        depth = 20
+    try:
+        interval_ms = int(websocket.query_params.get("interval_ms", "80"))
+    except ValueError:
+        interval_ms = 80
+
+    upstream_url = build_upstream_ws_url(symbol, depth=depth, interval_ms=interval_ms)
+
+    async def _drain_client() -> None:
+        try:
+            while True:
+                await websocket.receive_text()
+        except Exception:
+            return
+
+    drain_task = asyncio.create_task(_drain_client())
+    try:
+        async with websockets.connect(
+            upstream_url,
+            open_timeout=5,
+            ping_interval=15,
+            ping_timeout=10,
+            max_queue=32,
+            proxy=None,
+        ) as upstream:
+            async for raw in upstream:
+                if isinstance(raw, bytes):
+                    await websocket.send_bytes(raw)
+                else:
+                    await websocket.send_text(raw)
+    except WebSocketDisconnect:
+        return
+    except Exception as exc:
+        try:
+            await websocket.send_json({
+                "error": True,
+                "detail": f"Rust 订单簿流连接中断: {exc}",
+            })
+        except Exception:
+            pass
+    finally:
+        drain_task.cancel()
 
 
 # ---------------------- 前端 Vue SPA 静态托管 ----------------------

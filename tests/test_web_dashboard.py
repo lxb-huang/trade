@@ -555,6 +555,48 @@ class WebDashboardTest(unittest.TestCase):
         self.assertEqual(self.client.delete(f"/api/users/{logs_only_id}").status_code, 200)
         self.assertEqual(self.client.delete(f"/api/users/{viewer_id}").status_code, 200)
 
+    def test_orderbook_endpoints_rbac_and_proxy(self) -> None:
+        from unittest.mock import AsyncMock
+        from web.services.orderbook_service import normalize_contract
+
+        self.assertEqual(normalize_contract("btc"), "BTC_USDT")
+        self.assertEqual(normalize_contract("ETH/USDT:USDT"), "ETH_USDT")
+        self.assertEqual(normalize_contract("SOL_USDT"), "SOL_USDT")
+
+        # 未登录访问订单簿接口返回 401
+        self.assertEqual(self.client.get("/api/orderbooks/health").status_code, 401)
+        self.assertEqual(self.client.get("/api/orderbook/BTC").status_code, 401)
+
+        # 登录后代理调用 Rust 订单簿引擎
+        self.client.post("/api/auth/login", json={"username": "admin", "password": "StrongPass123!"})
+        fake_snap = {
+            "contract": "BTC_USDT",
+            "symbol": "BTC",
+            "pair": "BTC/USDT:USDT",
+            "healthy": True,
+            "stale": False,
+            "best_bid": 46482.8,
+            "best_ask": 46482.9,
+            "spread_bps": 0.02,
+            "bids": [{"price": 46482.8, "size": 100.0}],
+            "asks": [{"price": 46482.9, "size": 120.0}],
+            "latency": {"p50_oneway_ms": 3.9, "p99_oneway_ms": 4.6, "last_apply_us": 16},
+        }
+        fake_slip = {
+            "contract": "BTC_USDT",
+            "healthy": True,
+            "estimate": {"side": "buy", "vwap": 46483.1, "slippage_vs_mid_bps": 0.05},
+        }
+        with patch.object(web_app, "fetch_orderbook_snapshot", new=AsyncMock(return_value=fake_snap)):
+            res = self.client.get("/api/orderbook/BTC?depth=20")
+            self.assertEqual(res.status_code, 200)
+            self.assertEqual(res.json()["contract"], "BTC_USDT")
+            self.assertLess(res.json()["latency"]["p50_oneway_ms"], 10.0)
+        with patch.object(web_app, "fetch_slippage_estimate", new=AsyncMock(return_value=fake_slip)):
+            res_s = self.client.get("/api/orderbook/BTC/slippage?side=buy&notional=10000")
+            self.assertEqual(res_s.status_code, 200)
+            self.assertEqual(res_s.json()["estimate"]["side"], "buy")
+
 
 if __name__ == "__main__":
     unittest.main()

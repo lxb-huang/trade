@@ -59,6 +59,8 @@ spec:
               value: p5-quant
             - name: DASHBOARD_COOKIE_SECURE
               value: "1"
+            - name: ORDERBOOK_ENGINE_URL
+              value: "http://p5-orderbook:9100"
             - name: P5_DB_URL
               valueFrom:
                 secretKeyRef:
