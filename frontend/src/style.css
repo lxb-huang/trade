@@ -42,6 +42,23 @@ body {
   --el-table-border-color: rgba(51, 65, 85, 0.45);
 }
 
+/* 防止固定列在横向滚动时因透明背景与底层单元格文字重叠 */
+.el-table .el-table__cell.el-table-fixed-column--right,
+.el-table .el-table__cell.el-table-fixed-column--left {
+  background-color: #0f1625 !important;
+}
+.el-table thead .el-table__cell.el-table-fixed-column--right,
+.el-table thead .el-table__cell.el-table-fixed-column--left {
+  background-color: #192336 !important;
+}
+.el-table__body tr.hover-row > td.el-table__cell.el-table-fixed-column--right,
+.el-table__body tr:hover > td.el-table__cell.el-table-fixed-column--right {
+  background-color: #192438 !important;
+}
+.el-table .el-table-fixed-column--right.is-first-column {
+  box-shadow: -8px 0 14px -6px rgba(0, 0, 0, 0.55);
+}
+
 ::-webkit-scrollbar {
   width: 7px;
   height: 7px;

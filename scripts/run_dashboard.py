@@ -11,7 +11,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from web.auth import AUTH_FILE, auth_manager
+from web.auth import auth_manager
 
 
 def main() -> int:
@@ -21,16 +21,28 @@ def main() -> int:
     args = parser.parse_args()
 
     os.environ.setdefault("PYTHONUTF8", "1")
+    auth_manager.ensure_initialized()
+    backend_label = "PostgreSQL" if auth_manager.storage_backend == "postgresql" else "SQLite"
+
     if auth_manager.initial_password:
         print("=" * 64)
-        print("首次启动已自动生成后台管理员账号（已哈希保存至本地忽略文件）：")
-        print(f"  配置文件 : {AUTH_FILE}")
-        print(f"  用户名   : {auth_manager._state['username']}")
+        print(f"首次启动已初始化后台超级管理员账号（已哈希存储至 {backend_label} `dashboard_users` 表）：")
+        print(f"  存储后端 : {backend_label}")
+        print(f"  用户名   : {auth_manager.initial_username}")
         print(f"  初始密码 : {auth_manager.initial_password}")
-        print("登录后可在【系统与配置】中随时修改密码。")
+        print("登录后可在【引擎控制与配置】修改密码，或在【用户与权限管理】管理多用户权限。")
         print("=" * 64, flush=True)
+    elif auth_manager.migrated_from_file:
+        print(
+            f"已将旧版管理员账号 ({auth_manager.initial_username}) 自动迁移至 {backend_label} `dashboard_users` 表。",
+            flush=True,
+        )
     else:
-        print(f"已加载本地管理员配置: {AUTH_FILE} (用户: {auth_manager._state['username']})", flush=True)
+        summary = auth_manager.list_users()
+        print(
+            f"已连接 {backend_label} 用户鉴权表 `dashboard_users` (共 {summary['total']} 名用户，启用 {summary['active_count']} 名)",
+            flush=True,
+        )
 
     print(f"启动 P5 量化后台管理服务: http://{args.host}:{args.port}", flush=True)
     uvicorn.run("web.app:app", host=args.host, port=args.port, log_level="info")

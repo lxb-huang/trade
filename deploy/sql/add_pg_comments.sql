@@ -180,4 +180,47 @@ COMMENT ON COLUMN public."KeyValueStore".datetime_value IS '时间戳类型值�
 COMMENT ON COLUMN public."KeyValueStore".float_value IS '浮点数类型值';
 COMMENT ON COLUMN public."KeyValueStore".int_value IS '整数类型值';
 
+-- ============================================================
+-- 8. dashboard_users：P5 量化后台管理用户与 RBAC 权限表（16 字段）
+-- ============================================================
+COMMENT ON TABLE public.dashboard_users IS 'P5 量化后台管理用户与权限表：持久化后台多用户账号、scrypt 密码哈希、角色模板、启用状态与 JSONB 细粒度模块/按钮权限清单';
+
+COMMENT ON COLUMN public.dashboard_users.id IS '后台用户主键 ID（自增）';
+COMMENT ON COLUMN public.dashboard_users.username IS '登录用户名（全局唯一，3-32 位字母/数字/下划线/点/短横线）';
+COMMENT ON COLUMN public.dashboard_users.display_name IS '用户显示姓名或岗位称呼';
+COMMENT ON COLUMN public.dashboard_users.role IS '角色模板编码（super_admin=超级管理员，operator=运维交易员，researcher=策略研究员，viewer=只读观察员，custom=自定义权限）';
+COMMENT ON COLUMN public.dashboard_users.is_superuser IS '是否为超级管理员（true=自动拥有全部模块与按钮最高权限）';
+COMMENT ON COLUMN public.dashboard_users.is_active IS '账号是否启用（false=禁用，拒绝登录并立即失效现有会话）';
+COMMENT ON COLUMN public.dashboard_users.permissions_json IS '细粒度权限码数组 JSONB（如 ["overview:view","backtest:view","backtest:run"]，控制模块可见性与按钮操作权限）';
+COMMENT ON COLUMN public.dashboard_users.salt IS 'scrypt 密码哈希随机盐（16 字节十六进制）';
+COMMENT ON COLUMN public.dashboard_users.password_hash IS 'scrypt(n=16384,r=8,p=1) 密码派生哈希（十六进制）';
+COMMENT ON COLUMN public.dashboard_users.token_version IS '会话令牌版本号（修改密码、重置密码或禁用账号时自增，使旧 Cookie 立即作废）';
+COMMENT ON COLUMN public.dashboard_users.notes IS '管理员填写的账号备注说明';
+COMMENT ON COLUMN public.dashboard_users.last_login_at IS '最近一次成功登录时间（北京时间 UTC+8）';
+COMMENT ON COLUMN public.dashboard_users.last_login_ip IS '最近一次成功登录来源 IP';
+COMMENT ON COLUMN public.dashboard_users.created_by IS '创建该用户的管理员账号（system/migration 表示系统初始化或自动迁移）';
+COMMENT ON COLUMN public.dashboard_users.created_at IS '用户创建时间（北京时间 UTC+8）';
+COMMENT ON COLUMN public.dashboard_users.updated_at IS '用户信息或权限最后更新时间（北京时间 UTC+8）';
+
+-- ============================================================
+-- 9. dashboard_auth_meta：后台鉴权全局元数据表（3 字段）
+-- ============================================================
+COMMENT ON TABLE public.dashboard_auth_meta IS '后台鉴权全局元数据表：保存 HMAC-SHA256 会话 Cookie 签名密钥等全局安全配置';
+
+COMMENT ON COLUMN public.dashboard_auth_meta.meta_key IS '元数据键名（主键，如 jwt_secret_key）';
+COMMENT ON COLUMN public.dashboard_auth_meta.meta_value IS '元数据值（如 256-bit 会话签名密钥）';
+COMMENT ON COLUMN public.dashboard_auth_meta.updated_at IS '最后更新时间（北京时间 UTC+8）';
+
+-- ============================================================
+-- 10. dashboard_audit_logs：后台操作安全审计日志表（6 字段）
+-- ============================================================
+COMMENT ON TABLE public.dashboard_audit_logs IS '后台操作安全审计日志表：记录所有管理员登录、登出、改密、引擎启停、参数变更、回测发起及用户权限变更记录';
+
+COMMENT ON COLUMN public.dashboard_audit_logs.id IS '审计记录主键 ID（自增）';
+COMMENT ON COLUMN public.dashboard_audit_logs.event_time IS '事件发生时间（北京时间 UTC+8）';
+COMMENT ON COLUMN public.dashboard_audit_logs.actor IS '操作人用户名';
+COMMENT ON COLUMN public.dashboard_audit_logs.action IS '操作类型标识（如 login、create_user、update_user、service_restart、update_p5_config）';
+COMMENT ON COLUMN public.dashboard_audit_logs.detail IS '操作详细摘要信息';
+COMMENT ON COLUMN public.dashboard_audit_logs.ip IS '客户端来源 IP 地址';
+
 COMMIT;

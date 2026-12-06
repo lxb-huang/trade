@@ -12,9 +12,18 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, W
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from web.auth import COOKIE_NAME, SESSION_TTL_SECONDS, auth_manager, require_user
+from web.auth import (
+    COOKIE_NAME,
+    SESSION_TTL_SECONDS,
+    auth_manager,
+    extract_token,
+    get_permission_catalog,
+    require_auth_user,
+    require_permission,
+    user_has_permission,
+)
 from web.services.backtest_service import (
     BacktestRunCreateRequest,
     delete_backtest_run,
@@ -48,7 +57,7 @@ SYMBOL_TO_PAIR = {p.split("/")[0]: p for p in PAIRS}
 
 
 async def _slow_sync_loop() -> None:
-    """后台独立协程每 3 秒刷新 SQLite 持仓缓存与进程状态，绝不阻塞 /ws/live 毫秒推送。"""
+    """后台独立协程每 3 秒刷新数据库持仓缓存与进程状态，绝不阻塞 /ws/live 毫秒推送。"""
     while True:
         try:
             await asyncio.to_thread(refresh_trade_cache)
@@ -63,6 +72,10 @@ async def _slow_sync_loop() -> None:
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     slow_task: asyncio.Task | None = None
+    try:
+        await asyncio.to_thread(auth_manager.ensure_initialized)
+    except Exception:
+        pass
     if os.environ.get("P5_DASHBOARD_SKIP_MARKET_LOOP") != "1":
         try:
             await asyncio.to_thread(ensure_backtest_schema_and_seed)
@@ -82,7 +95,7 @@ async def lifespan(_: FastAPI):
         await market_service.stop()
 
 
-app = FastAPI(title="P5 海龟量化交易后台", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="P5 海龟量化交易后台", version="2.0.0", lifespan=lifespan)
 
 # 仅开发期 Vite 代理/本地调试开放同机跨域
 app.add_middleware(
@@ -109,6 +122,36 @@ class ServiceActionRequest(BaseModel):
     check_seconds: int = 60
 
 
+class CreateUserRequest(BaseModel):
+    username: str = Field(min_length=3, max_length=32)
+    password: str = Field(min_length=8, max_length=128)
+    display_name: str = Field(default="", max_length=120)
+    role: str = Field(default="viewer", max_length=32)
+    is_superuser: bool = False
+    permissions: list[str] | None = None
+    is_active: bool = True
+    notes: str = Field(default="", max_length=300)
+
+
+class UpdateUserRequest(BaseModel):
+    display_name: str | None = Field(default=None, max_length=120)
+    role: str | None = Field(default=None, max_length=32)
+    is_superuser: bool | None = None
+    permissions: list[str] | None = None
+    is_active: bool | None = None
+    notes: str | None = Field(default=None, max_length=300)
+
+
+class UpdateUserPermissionsRequest(BaseModel):
+    role: str = Field(default="custom", max_length=32)
+    is_superuser: bool = False
+    permissions: list[str] = Field(default_factory=list)
+
+
+class ResetUserPasswordRequest(BaseModel):
+    new_password: str = Field(min_length=8, max_length=128)
+
+
 COOKIE_SECURE = os.environ.get("DASHBOARD_COOKIE_SECURE", "0") == "1"
 
 
@@ -116,16 +159,14 @@ def _client_ip(request: Request) -> str:
     return request.client.host if request.client else "unknown"
 
 
-# ---------------------- 鉴权接口 ----------------------
+# ---------------------- 鉴权与权限目录接口 ----------------------
 
 
 @app.post("/api/auth/login")
 def login(payload: LoginRequest, request: Request, response: Response):
     ip = _client_ip(request)
-    if not auth_manager.verify_credentials(payload.username, payload.password, ip):
-        auth_manager.record_audit(payload.username, "login_failed", "用户名或密码错误", ip)
-        raise HTTPException(status_code=401, detail="用户名或密码错误")
-    token = auth_manager.create_token(payload.username.strip())
+    user = auth_manager.authenticate(payload.username, payload.password, ip)
+    token = auth_manager.create_token_for_user(user)
     response.set_cookie(
         key=COOKIE_NAME,
         value=token,
@@ -134,24 +175,45 @@ def login(payload: LoginRequest, request: Request, response: Response):
         secure=COOKIE_SECURE,
         samesite="lax",
     )
-    auth_manager.record_audit(payload.username.strip(), "login", "管理员登录后台", ip)
-    return {"authenticated": True, "username": payload.username.strip()}
+    auth_manager.record_audit(user["username"], "login", f"登录后台（角色: {user['role_label']}）", ip)
+    return {
+        "authenticated": True,
+        "username": user["username"],
+        "user": user,
+        "permissions": user["permissions"],
+        "is_superuser": user["is_superuser"],
+    }
 
 
 @app.post("/api/auth/logout")
 def logout(request: Request, response: Response):
-    token = request.cookies.get(COOKIE_NAME)
-    user = auth_manager.verify_token(token) or "anonymous"
+    token = extract_token(request, request.cookies.get(COOKIE_NAME))
+    user = auth_manager.verify_token_user(token)
+    actor = user["username"] if user else "anonymous"
     response.delete_cookie(key=COOKIE_NAME)
-    auth_manager.record_audit(user, "logout", "管理员退出登录", _client_ip(request))
+    auth_manager.record_audit(actor, "logout", "用户退出登录", _client_ip(request))
     return {"authenticated": False}
 
 
 @app.get("/api/auth/me")
 def me(request: Request):
-    token = request.cookies.get(COOKIE_NAME)
-    user = auth_manager.verify_token(token)
-    return {"authenticated": user is not None, "username": user}
+    token = extract_token(request, request.cookies.get(COOKIE_NAME))
+    user = auth_manager.verify_token_user(token)
+    if not user:
+        return {
+            "authenticated": False,
+            "username": None,
+            "user": None,
+            "permissions": [],
+            "is_superuser": False,
+        }
+    return {
+        "authenticated": True,
+        "username": user["username"],
+        "user": user,
+        "permissions": user["permissions"],
+        "is_superuser": user["is_superuser"],
+    }
 
 
 @app.post("/api/auth/change-password")
@@ -159,10 +221,15 @@ def change_password(
     payload: ChangePasswordRequest,
     request: Request,
     response: Response,
-    user: str = Depends(require_user),
+    user: dict = Depends(require_auth_user),
 ):
-    auth_manager.change_password(payload.old_password, payload.new_password, _client_ip(request))
-    new_token = auth_manager.create_token(user)
+    updated = auth_manager.change_password(
+        user["username"],
+        payload.old_password,
+        payload.new_password,
+        _client_ip(request),
+    )
+    new_token = auth_manager.create_token_for_user(updated)
     response.set_cookie(
         key=COOKIE_NAME,
         value=new_token,
@@ -172,6 +239,113 @@ def change_password(
         samesite="lax",
     )
     return {"ok": True, "message": "密码已更新"}
+
+
+@app.get("/api/permissions")
+def api_permissions(_: dict = Depends(require_auth_user)):
+    return get_permission_catalog()
+
+
+# ---------------------- 用户与权限管理接口 ----------------------
+
+
+@app.get("/api/users")
+async def api_list_users(
+    keyword: str = Query(default=""),
+    role: str = Query(default=""),
+    status: str = Query(default=""),
+    _: dict = Depends(require_permission("users:view")),
+):
+    return await asyncio.to_thread(auth_manager.list_users, keyword, role, status)
+
+
+@app.post("/api/users")
+async def api_create_user(
+    payload: CreateUserRequest,
+    request: Request,
+    actor: dict = Depends(require_permission("users:create")),
+):
+    return await asyncio.to_thread(
+        auth_manager.create_user,
+        actor,
+        payload.username,
+        payload.password,
+        payload.display_name,
+        payload.role,
+        payload.is_superuser,
+        payload.permissions,
+        payload.is_active,
+        payload.notes,
+        _client_ip(request),
+    )
+
+
+@app.put("/api/users/{user_id}")
+async def api_update_user(
+    user_id: int,
+    payload: UpdateUserRequest,
+    request: Request,
+    actor: dict = Depends(require_permission("users:edit")),
+):
+    return await asyncio.to_thread(
+        auth_manager.update_user,
+        actor,
+        user_id,
+        payload.display_name,
+        payload.role,
+        payload.is_superuser,
+        payload.permissions,
+        payload.is_active,
+        payload.notes,
+        _client_ip(request),
+    )
+
+
+@app.put("/api/users/{user_id}/permissions")
+async def api_update_user_permissions(
+    user_id: int,
+    payload: UpdateUserPermissionsRequest,
+    request: Request,
+    actor: dict = Depends(require_permission("users:edit")),
+):
+    return await asyncio.to_thread(
+        auth_manager.update_user,
+        actor,
+        user_id,
+        None,
+        payload.role,
+        payload.is_superuser,
+        payload.permissions,
+        None,
+        None,
+        _client_ip(request),
+    )
+
+
+@app.post("/api/users/{user_id}/reset-password")
+async def api_reset_user_password(
+    user_id: int,
+    payload: ResetUserPasswordRequest,
+    request: Request,
+    actor: dict = Depends(require_permission("users:edit")),
+):
+    updated = await asyncio.to_thread(
+        auth_manager.reset_user_password,
+        actor,
+        user_id,
+        payload.new_password,
+        _client_ip(request),
+    )
+    return {"ok": True, "user": updated, "message": f"已重置用户 {updated['username']} 的登录密码"}
+
+
+@app.delete("/api/users/{user_id}")
+async def api_delete_user(
+    user_id: int,
+    request: Request,
+    actor: dict = Depends(require_permission("users:delete")),
+):
+    return await asyncio.to_thread(auth_manager.delete_user, actor, user_id, _client_ip(request))
 
 
 # ---------------------- 核心量化数据接口 ----------------------
@@ -206,18 +380,18 @@ async def _build_overview_payload() -> dict:
 
 
 @app.get("/api/overview")
-async def api_overview(_: str = Depends(require_user)):
+async def api_overview(_: dict = Depends(require_permission("overview:view"))):
     return await _build_overview_payload()
 
 
 @app.post("/api/market/refresh")
-async def api_market_refresh(_: str = Depends(require_user)):
+async def api_market_refresh(_: dict = Depends(require_permission("market:refresh"))):
     await market_service.refresh_once()
     return {"ok": True, "updated_at": market_service.get_snapshots()["updated_at"]}
 
 
 @app.get("/api/charts/{symbol}")
-async def api_chart(symbol: str, _: str = Depends(require_user)):
+async def api_chart(symbol: str, _: dict = Depends(require_permission("charts:view"))):
     pair = SYMBOL_TO_PAIR.get(symbol.upper(), symbol)
     if pair not in PAIRS:
         raise HTTPException(status_code=404, detail=f"不支持的交易对: {symbol}")
@@ -238,8 +412,13 @@ async def api_chart(symbol: str, _: str = Depends(require_user)):
 
 
 @app.get("/api/backtests")
-async def api_backtests(_: str = Depends(require_user)):
-    return await asyncio.to_thread(get_backtest_reports)
+async def api_backtests(_: dict = Depends(require_permission("backtest:view"))):
+    reports = await asyncio.to_thread(get_backtest_reports)
+    snapshot = await asyncio.to_thread(get_portfolio_snapshot, {})
+    return {
+        **reports,
+        "closed_trades": snapshot.get("closed_trades", []),
+    }
 
 
 @app.get("/api/backtests/runs")
@@ -248,13 +427,13 @@ async def api_list_backtest_runs(
     status: str = Query(default=""),
     keyword: str = Query(default=""),
     limit: int = Query(default=100, ge=1, le=200),
-    _: str = Depends(require_user),
+    _: dict = Depends(require_permission("backtest:view")),
 ):
     return await asyncio.to_thread(list_backtest_runs, strategy, status, keyword, limit)
 
 
 @app.get("/api/backtests/runs/{run_id}")
-async def api_get_backtest_run(run_id: int, _: str = Depends(require_user)):
+async def api_get_backtest_run(run_id: int, _: dict = Depends(require_permission("backtest:view"))):
     detail = await asyncio.to_thread(get_backtest_run_detail, run_id)
     if detail is None:
         raise HTTPException(status_code=404, detail=f"未找到回测记录 #{run_id}")
@@ -265,14 +444,15 @@ async def api_get_backtest_run(run_id: int, _: str = Depends(require_user)):
 async def api_create_backtest_run(
     payload: BacktestRunCreateRequest,
     request: Request,
-    user: str = Depends(require_user),
+    user: dict = Depends(require_permission("backtest:run")),
 ):
+    username = user["username"]
     try:
-        run = await asyncio.to_thread(start_backtest_run, payload, user)
+        run = await asyncio.to_thread(start_backtest_run, payload, username)
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     auth_manager.record_audit(
-        user,
+        username,
         "start_backtest_run",
         f"id={run['id']} name={payload.name} range={payload.start_date}-{payload.end_date} E={payload.channel_entry_period}/X={payload.channel_exit_period}",
         _client_ip(request),
@@ -284,7 +464,7 @@ async def api_create_backtest_run(
 async def api_delete_backtest_run(
     run_id: int,
     request: Request,
-    user: str = Depends(require_user),
+    user: dict = Depends(require_permission("backtest:delete")),
 ):
     try:
         res = await asyncio.to_thread(delete_backtest_run, run_id)
@@ -292,7 +472,7 @@ async def api_delete_backtest_run(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    auth_manager.record_audit(user, "delete_backtest_run", f"id={run_id}", _client_ip(request))
+    auth_manager.record_audit(user["username"], "delete_backtest_run", f"id={run_id}", _client_ip(request))
     return res
 
 
@@ -303,17 +483,21 @@ async def api_logs(
     hide_heartbeat: bool = Query(default=True),
     level: Literal["ALL", "TRADE", "WARNING", "ERROR"] = Query(default="ALL"),
     keyword: str = Query(default=""),
-    _: str = Depends(require_user),
+    _: dict = Depends(require_permission("logs:view")),
 ):
     return await asyncio.to_thread(read_logs, source, limit, hide_heartbeat, level, keyword)
 
 
 @app.get("/api/config")
-async def api_get_config(_: str = Depends(require_user)):
+async def api_get_config(user: dict = Depends(require_permission("settings:view"))):
+    can_view_audits = user_has_permission(user, "audit:view")
+    services = await asyncio.to_thread(get_services_status)
     return {
         "p5": read_p5_config(),
         "smtp": read_smtp_info(),
-        "audits": auth_manager.recent_audits(30),
+        "services": services,
+        "audits": auth_manager.recent_audits(30) if can_view_audits else [],
+        "can_view_audits": can_view_audits,
     }
 
 
@@ -321,11 +505,11 @@ async def api_get_config(_: str = Depends(require_user)):
 async def api_update_config(
     payload: TurtleP5ParamsUpdate,
     request: Request,
-    user: str = Depends(require_user),
+    user: dict = Depends(require_permission("config:edit")),
 ):
     updated = update_p5_params(payload)
     auth_manager.record_audit(
-        user,
+        user["username"],
         "update_p5_config",
         f"E={payload.channel_entry_period}/X={payload.channel_exit_period}, risk={payload.risk_fraction}, lev={payload.research_leverage}x, cmp={payload.compound_wallet}",
         _client_ip(request),
@@ -339,7 +523,7 @@ async def api_control_service(
     action: Literal["start", "stop", "restart"],
     request: Request,
     body: ServiceActionRequest | None = None,
-    user: str = Depends(require_user),
+    user: dict = Depends(require_permission("service:control")),
 ):
     opts = body or ServiceActionRequest()
     if action == "start":
@@ -348,14 +532,17 @@ async def api_control_service(
         result = await asyncio.to_thread(stop_service, target)
     else:
         result = await asyncio.to_thread(restart_service, target, opts.routine_minutes, opts.check_seconds)
-    auth_manager.record_audit(user, f"service_{action}", f"target={target}", _client_ip(request))
+    auth_manager.record_audit(user["username"], f"service_{action}", f"target={target}", _client_ip(request))
     return {"ok": True, "result": result, "services": await asyncio.to_thread(get_services_status)}
 
 
 @app.post("/api/monitor/test-email")
-async def api_test_email(request: Request, user: str = Depends(require_user)):
+async def api_test_email(
+    request: Request,
+    user: dict = Depends(require_permission("monitor:test_email")),
+):
     res = await asyncio.to_thread(send_test_email)
-    auth_manager.record_audit(user, "send_test_email", f"ok={res['ok']}", _client_ip(request))
+    auth_manager.record_audit(user["username"], "send_test_email", f"ok={res['ok']}", _client_ip(request))
     if not res["ok"]:
         raise HTTPException(status_code=500, detail="\n".join(res["output"]) or "测试邮件发送失败")
     return res
@@ -365,7 +552,7 @@ async def api_test_email(request: Request, user: str = Depends(require_user)):
 
 
 def _build_fast_overview_payload() -> dict:
-    """纯内存组装完整概览（<0.1ms，无 SQLite 读盘与进程枚举阻塞）。"""
+    """纯内存组装完整概览（<0.1ms，无数据库读盘与进程枚举阻塞）。"""
     market = market_service.get_snapshots()
     portfolio = get_fast_portfolio_snapshot(market["by_pair"])
     services = get_cached_services_status()
@@ -393,8 +580,12 @@ def _build_fast_overview_payload() -> dict:
 @app.websocket("/ws/live")
 async def ws_live(websocket: WebSocket):
     token = websocket.cookies.get(COOKIE_NAME)
-    if not auth_manager.verify_token(token):
+    user = auth_manager.verify_token_user(token)
+    if not user:
         await websocket.close(code=4401)
+        return
+    if not user_has_permission(user, "overview:view"):
+        await websocket.close(code=4403)
         return
     await websocket.accept()
     last_seq = -1
@@ -434,10 +625,10 @@ async def ws_live(websocket: WebSocket):
                         "portfolio": fast_portfolio,
                         "market": {
                             "updated_at": market["updated_at"],
-                            "updated_ms": market["updated_ms"],
+                            "updated_ms": market.get("updated_ms"),
                             "age_seconds": market["age_seconds"],
                             "error": market["error"],
-                            "stream": market["stream"],
+                            "stream": market.get("stream"),
                             "pairs": market["pairs"],
                         },
                         "latest_candles": market_service.get_latest_candles(),

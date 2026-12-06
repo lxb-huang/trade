@@ -13,8 +13,8 @@ from fastapi.testclient import TestClient
 os.environ["P5_DASHBOARD_SKIP_MARKET_LOOP"] = "1"
 
 import web.app as web_app
-from web.auth import AuthManager, COOKIE_NAME
-from web.services import config_service
+from web.auth import AuthManager, COOKIE_NAME, _hash_password
+from web.services import config_service, trade_service
 from web.services.trade_service import get_portfolio_snapshot
 
 
@@ -25,14 +25,26 @@ class WebDashboardTest(unittest.TestCase):
         tmp_path = Path(self.tmp.name)
         self.auth_file = tmp_path / "auth.json"
         self.audit_file = tmp_path / "audit.jsonl"
+        self.auth_db_file = tmp_path / "auth.sqlite"
+        self.auth_db_url = f"sqlite:///{self.auth_db_file.as_posix()}"
         self.cfg_file = tmp_path / "config.turtle-p5.json"
         self.cfg_file.write_text(
             Path(__file__).resolve().parents[1].joinpath("user_data/config.turtle-p5.json").read_text(encoding="utf-8"),
             encoding="utf-8",
         )
         with patch.dict(os.environ, {"DASHBOARD_ADMIN_USER": "admin", "DASHBOARD_ADMIN_PASS": "StrongPass123!"}):
-            self.auth = AuthManager(auth_file=self.auth_file, audit_file=self.audit_file)
+            self.auth = AuthManager(
+                db_url=self.auth_db_url,
+                auth_file=self.auth_file,
+                audit_file=self.audit_file,
+            )
 
+        def _cleanup_auth_engine() -> None:
+            eng = trade_service._sa_engines.pop(self.auth_db_url, None)
+            if eng is not None:
+                eng.dispose()
+
+        self.addCleanup(_cleanup_auth_engine)
         self.enterContext(patch.object(web_app, "auth_manager", self.auth))
         self.enterContext(patch("web.auth.auth_manager", self.auth))
         self.enterContext(patch.object(config_service, "CONFIG_PATH", self.cfg_file))
@@ -315,6 +327,230 @@ class WebDashboardTest(unittest.TestCase):
             deleted = self.client.delete(f"/api/backtests/runs/{new_id}")
             self.assertEqual(deleted.status_code, 200)
             self.assertEqual(self.client.get(f"/api/backtests/runs/{new_id}").status_code, 404)
+
+    def test_legacy_auth_json_migrates_seamlessly_into_db(self) -> None:
+        tmp_path = Path(self.tmp.name) / "legacy_mig"
+        tmp_path.mkdir(parents=True, exist_ok=True)
+        legacy_auth = tmp_path / ".dashboard-auth.json"
+        legacy_audit = tmp_path / ".dashboard-audit.jsonl"
+        mig_db = tmp_path / "migrated.sqlite"
+        mig_url = f"sqlite:///{mig_db.as_posix()}"
+
+        salt = "00112233445566778899aabbccddeeff"
+        secret_key = "ab" * 32
+        legacy_auth.write_text(
+            json.dumps(
+                {
+                    "username": "legacy_boss",
+                    "salt": salt,
+                    "password_hash": _hash_password("OldLegacyPass99!", salt),
+                    "secret_key": secret_key,
+                    "token_version": 3,
+                    "updated_at": "2026-12-01T00:00:00+08:00",
+                }
+            ),
+            encoding="utf-8",
+        )
+        legacy_audit.write_text(
+            json.dumps({"time": "2026-12-01 08:00:00", "actor": "legacy_boss", "action": "login", "detail": "ok", "ip": "127.0.0.1"}) + "\n",
+            encoding="utf-8",
+        )
+
+        def _cleanup_mig() -> None:
+            eng = trade_service._sa_engines.pop(mig_url, None)
+            if eng is not None:
+                eng.dispose()
+
+        self.addCleanup(_cleanup_mig)
+        migrated = AuthManager(db_url=mig_url, auth_file=legacy_auth, audit_file=legacy_audit)
+        self.assertTrue(migrated.migrated_from_file)
+        user = migrated.authenticate("legacy_boss", "OldLegacyPass99!", "127.0.0.1")
+        self.assertTrue(user["is_superuser"])
+        self.assertEqual(user["token_version"], 3)
+        self.assertEqual(migrated._get_secret_key(), secret_key)
+        self.assertGreaterEqual(len(migrated.recent_audits(10)), 2)
+
+    def test_user_management_crud_and_rbac_permission_enforcement(self) -> None:
+        from starlette.websockets import WebSocketDisconnect
+
+        # 1. 超级管理员登录
+        login_res = self.client.post("/api/auth/login", json={"username": "admin", "password": "StrongPass123!"})
+        self.assertEqual(login_res.status_code, 200)
+        self.assertTrue(login_res.json()["is_superuser"])
+        admin_id = login_res.json()["user"]["id"]
+
+        # 2. 获取权限目录与用户列表
+        cat_res = self.client.get("/api/permissions")
+        self.assertEqual(cat_res.status_code, 200)
+        self.assertGreaterEqual(len(cat_res.json()["modules"]), 6)
+
+        list_res = self.client.get("/api/users")
+        self.assertEqual(list_res.status_code, 200)
+        self.assertEqual(list_res.json()["total"], 1)
+
+        # 3. 禁止删除或禁用自己 / 最后一个超管
+        self.assertEqual(self.client.delete(f"/api/users/{admin_id}").status_code, 400)
+        self.assertEqual(self.client.put(f"/api/users/{admin_id}", json={"is_active": False}).status_code, 400)
+
+        # 4. 创建只读观察员 viewer_u（仅 overview/charts/backtest/logs 查看权限）
+        create_viewer = self.client.post(
+            "/api/users",
+            json={
+                "username": "viewer_u",
+                "password": "ViewerPass123!",
+                "display_name": "只读观察员",
+                "role": "viewer",
+                "is_superuser": False,
+                "is_active": True,
+                "notes": "仅看盘",
+            },
+        )
+        self.assertEqual(create_viewer.status_code, 200)
+        viewer_id = create_viewer.json()["id"]
+        self.assertEqual(create_viewer.json()["role"], "viewer")
+        self.assertIn("overview:view", create_viewer.json()["permissions"])
+        self.assertNotIn("config:edit", create_viewer.json()["permissions"])
+
+        # 5. 创建仅拥有日志查看权限的受限用户 logs_only（不含 overview:view）
+        create_logs_only = self.client.post(
+            "/api/users",
+            json={
+                "username": "logs_only",
+                "password": "LogsOnlyPass123!",
+                "display_name": "审计值班",
+                "role": "custom",
+                "is_superuser": False,
+                "permissions": ["logs:view"],
+                "is_active": True,
+            },
+        )
+        self.assertEqual(create_logs_only.status_code, 200)
+        logs_only_id = create_logs_only.json()["id"]
+
+        # 6. 切换为 viewer_u 登录，验证所有无权限接口均返回 403
+        viewer_client = TestClient(web_app.app)
+        v_login = viewer_client.post("/api/auth/login", json={"username": "viewer_u", "password": "ViewerPass123!"})
+        self.assertEqual(v_login.status_code, 200)
+        self.assertFalse(v_login.json()["is_superuser"])
+
+        # 有权限：overview / logs / me / change-password
+        self.assertEqual(viewer_client.get("/api/overview").status_code, 200)
+        self.assertEqual(viewer_client.get("/api/logs").status_code, 200)
+
+        # 无权限：刷新行情、修改参数、启停引擎、测试邮件、查看配置、用户管理、发起回测、删除回测
+        self.assertEqual(viewer_client.post("/api/market/refresh").status_code, 403)
+        self.assertEqual(viewer_client.get("/api/config").status_code, 403)
+        self.assertEqual(
+            viewer_client.put(
+                "/api/config/p5",
+                json={
+                    "channel_entry_period": 330,
+                    "channel_exit_period": 60,
+                    "portfolio_cap": 3,
+                    "risk_fraction": 0.03,
+                    "max_notional_fraction": 1.2,
+                    "max_total_notional_fraction": 3.0,
+                    "research_leverage": 5,
+                    "compound_wallet": True,
+                },
+            ).status_code,
+            403,
+        )
+        self.assertEqual(viewer_client.post("/api/services/bot/restart").status_code, 403)
+        self.assertEqual(viewer_client.post("/api/monitor/test-email").status_code, 403)
+        self.assertEqual(viewer_client.get("/api/users").status_code, 403)
+        self.assertEqual(
+            viewer_client.post(
+                "/api/users",
+                json={"username": "hacker1", "password": "Password123!", "role": "super_admin"},
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            viewer_client.post(
+                "/api/backtests/runs",
+                json={"name": "denied", "start_date": "20260101", "end_date": "20260601"},
+            ).status_code,
+            403,
+        )
+        self.assertEqual(viewer_client.delete("/api/backtests/runs/1").status_code, 403)
+
+        # 7. 切换为 logs_only 登录：无 overview:view 时 /api/overview 返回 403，/ws/live 关闭 4403，但 /api/logs 可访问
+        logs_client = TestClient(web_app.app)
+        self.assertEqual(
+            logs_client.post("/api/auth/login", json={"username": "logs_only", "password": "LogsOnlyPass123!"}).status_code,
+            200,
+        )
+        self.assertEqual(logs_client.get("/api/overview").status_code, 403)
+        self.assertEqual(logs_client.get("/api/logs").status_code, 200)
+        with self.assertRaises(WebSocketDisconnect) as ctx:
+            with logs_client.websocket_connect("/ws/live"):
+                pass
+        self.assertEqual(ctx.exception.code, 4403)
+
+        # 8. 管理员在线为 viewer_u 授予 settings:view（不含 audit:view/config:edit）立即生效
+        upd_perm = self.client.put(
+            f"/api/users/{viewer_id}/permissions",
+            json={"role": "custom", "is_superuser": False, "permissions": ["overview:view", "settings:view"]},
+        )
+        self.assertEqual(upd_perm.status_code, 200)
+        cfg_as_viewer = viewer_client.get("/api/config")
+        self.assertEqual(cfg_as_viewer.status_code, 200)
+        self.assertEqual(cfg_as_viewer.json()["audits"], [])
+        self.assertFalse(cfg_as_viewer.json()["can_view_audits"])
+
+        # 9. 管理员重置 viewer_u 密码后旧会话立即失效，新密码可登录
+        rst = self.client.post(f"/api/users/{viewer_id}/reset-password", json={"new_password": "ResetPass789!"})
+        self.assertEqual(rst.status_code, 200)
+        self.assertEqual(viewer_client.get("/api/overview").status_code, 401)
+        self.assertEqual(
+            viewer_client.post("/api/auth/login", json={"username": "viewer_u", "password": "ResetPass789!"}).status_code,
+            200,
+        )
+
+        # 10. 禁用账号后立即失效且禁止登录（403）
+        dis = self.client.put(f"/api/users/{viewer_id}", json={"is_active": False})
+        self.assertEqual(dis.status_code, 200)
+        self.assertEqual(viewer_client.get("/api/overview").status_code, 401)
+        relogin = viewer_client.post("/api/auth/login", json={"username": "viewer_u", "password": "ResetPass789!"})
+        self.assertEqual(relogin.status_code, 403)
+
+        # 11. 防越权：仅拥有用户管理权限的非超管不能创建超管或授予超出自身范围的权限
+        sub_admin_res = self.client.post(
+            "/api/users",
+            json={
+                "username": "user_mgr",
+                "password": "UserMgrPass123!",
+                "role": "custom",
+                "is_superuser": False,
+                "permissions": ["users:view", "users:create", "users:edit", "logs:view"],
+            },
+        )
+        self.assertEqual(sub_admin_res.status_code, 200)
+        sub_client = TestClient(web_app.app)
+        self.assertEqual(
+            sub_client.post("/api/auth/login", json={"username": "user_mgr", "password": "UserMgrPass123!"}).status_code,
+            200,
+        )
+        self.assertEqual(
+            sub_client.post(
+                "/api/users",
+                json={"username": "esc_super", "password": "Password123!", "role": "super_admin", "is_superuser": True},
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            sub_client.post(
+                "/api/users",
+                json={"username": "esc_cfg", "password": "Password123!", "role": "custom", "permissions": ["config:edit"]},
+            ).status_code,
+            403,
+        )
+        self.assertEqual(sub_client.put(f"/api/users/{admin_id}", json={"display_name": "hijack"}).status_code, 403)
+
+        # 12. 超级管理员删除测试用户
+        self.assertEqual(self.client.delete(f"/api/users/{logs_only_id}").status_code, 200)
+        self.assertEqual(self.client.delete(f"/api/users/{viewer_id}").status_code, 200)
 
 
 if __name__ == "__main__":

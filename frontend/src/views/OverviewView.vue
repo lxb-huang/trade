@@ -85,7 +85,7 @@
             P5 采用纯海龟规则：无固定静态止盈，由 60 根（10 天）反向唐奇安通道动态锁盈，2×ATR(20) 固定硬止损兜底。
           </p>
         </div>
-        <el-button size="small" :loading="refreshing" @click="handleRefresh">刷新实时行情</el-button>
+        <el-button v-if="canRefreshMarket" size="small" :loading="refreshing" @click="handleRefresh">刷新实时行情</el-button>
       </div>
 
       <div v-if="portfolio.open_positions.length === 0" class="py-10 text-center text-slate-400 text-sm">
@@ -161,7 +161,7 @@
           </template>
         </el-table-column>
 
-        <el-table-column label="图表" width="72" align="center" fixed="right">
+        <el-table-column v-if="canViewCharts" label="图表" width="72" align="center" fixed="right">
           <template #default="{ row }">
             <el-button link type="primary" size="small" @click="$emit('inspect-chart', row.symbol)">看 K 线</el-button>
           </template>
@@ -174,8 +174,9 @@
       <div
         v-for="item in market.pairs"
         :key="item.pair"
-        class="terminal-card p-5 cursor-pointer hover:border-emerald-500/50 transition-colors"
-        @click="$emit('inspect-chart', item.symbol)"
+        class="terminal-card p-5 transition-colors"
+        :class="canViewCharts ? 'cursor-pointer hover:border-emerald-500/50' : ''"
+        @click="canViewCharts && $emit('inspect-chart', item.symbol)"
       >
         <div class="flex items-center justify-between mb-3">
           <div class="flex items-center gap-2">
@@ -238,6 +239,8 @@ defineEmits<{ (e: 'inspect-chart', symbol: string): void }>()
 
 const store = useDashboardStore()
 const refreshing = ref(false)
+const canRefreshMarket = computed(() => store.hasPermission('market:refresh'))
+const canViewCharts = computed(() => store.hasPermission('charts:view'))
 
 const portfolio = computed(() => store.overview!.portfolio)
 const market = computed(() => store.overview!.market)

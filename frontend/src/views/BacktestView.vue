@@ -22,7 +22,7 @@
       </div>
       <div class="flex items-center gap-2">
         <el-button size="small" :loading="loadingRuns" @click="loadRuns">刷新记录</el-button>
-        <el-button type="primary" size="small" :disabled="Boolean(runningId)" @click="openCreateDialog()">
+        <el-button v-if="canRunBacktest" type="primary" size="small" :disabled="Boolean(runningId)" @click="openCreateDialog()">
           + 发起云端新回测
         </el-button>
       </div>
@@ -164,9 +164,9 @@
             <div class="flex items-center justify-center gap-1">
               <el-button link type="primary" size="small" @click="inspectRun(row, false)">详情</el-button>
               <el-button v-if="row.has_charts" link type="success" size="small" @click="inspectRun(row, true)">切图</el-button>
-              <el-button link type="warning" size="small" :disabled="Boolean(runningId)" @click="cloneRunParams(row)">复用</el-button>
+              <el-button v-if="canRunBacktest" link type="warning" size="small" :disabled="Boolean(runningId)" @click="cloneRunParams(row)">复用</el-button>
               <el-button
-                v-if="row.source !== 'seed_baseline' && row.status !== 'running'"
+                v-if="canDeleteBacktest && row.source !== 'seed_baseline' && row.status !== 'running'"
                 link
                 type="danger"
                 size="small"
@@ -386,7 +386,10 @@ import {
 import { useDashboardStore } from '../stores/dashboard'
 
 const store = useDashboardStore()
-const closedTrades = computed(() => store.overview?.portfolio.closed_trades || [])
+const canRunBacktest = computed(() => store.hasPermission('backtest:run'))
+const canDeleteBacktest = computed(() => store.hasPermission('backtest:delete'))
+const fallbackClosedTrades = ref<any[]>([])
+const closedTrades = computed(() => store.overview?.portfolio.closed_trades ?? fallbackClosedTrades.value)
 const comparison = ref<any[]>([])
 const p5Full = ref<any>(null)
 const storageBackend = ref('postgresql')
@@ -686,6 +689,7 @@ onMounted(async () => {
   const data = await api.backtests()
   comparison.value = data.proposal_comparison || []
   p5Full.value = data.p5_windows?.full_2026 || null
+  fallbackClosedTrades.value = data.closed_trades || []
   storageBackend.value = data.storage_backend || 'postgresql'
   runs.value = data.runs || []
   runsTotal.value = data.runs_total || runs.value.length

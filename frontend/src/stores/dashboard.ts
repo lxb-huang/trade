@@ -1,6 +1,12 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
-import { api, type ApiError, type MarketPairSnapshot, type OverviewPayload } from '../api/client'
+import {
+  api,
+  type ApiError,
+  type AuthUserInfo,
+  type MarketPairSnapshot,
+  type OverviewPayload,
+} from '../api/client'
 import {
   GateDirectWsClient,
   type DirectPairPatch,
@@ -23,6 +29,9 @@ export const useDashboardStore = defineStore('dashboard', () => {
   const checkedAuth = ref(false)
   const authenticated = ref(false)
   const username = ref<string | null>(null)
+  const currentUser = ref<AuthUserInfo | null>(null)
+  const permissions = ref<string[]>([])
+  const isSuperuser = ref(false)
   const overview = ref<OverviewPayload | null>(null)
   const wsConnected = ref(false)
   const loadingOverview = ref(false)
@@ -43,6 +52,39 @@ export const useDashboardStore = defineStore('dashboard', () => {
   const lastPrices: Record<string, number> = {}
   const flashTimers: Record<string, number> = {}
   const directPairCache: Record<string, DirectPairPatch> = {}
+
+  function hasPermission(code: string): boolean {
+    if (!authenticated.value) return false
+    if (isSuperuser.value) return true
+    return permissions.value.includes(code)
+  }
+
+  function hasAnyPermission(codes: string[]): boolean {
+    return codes.some((c) => hasPermission(c))
+  }
+
+  function applySessionState(res: {
+    authenticated: boolean
+    username: string | null
+    user?: AuthUserInfo | null
+    permissions?: string[]
+    is_superuser?: boolean
+  }) {
+    authenticated.value = res.authenticated
+    username.value = res.username
+    currentUser.value = res.user ?? null
+    permissions.value = res.permissions ?? res.user?.permissions ?? []
+    isSuperuser.value = Boolean(res.is_superuser ?? res.user?.is_superuser)
+  }
+
+  function clearSessionState() {
+    authenticated.value = false
+    username.value = null
+    currentUser.value = null
+    permissions.value = []
+    isSuperuser.value = false
+    overview.value = null
+  }
 
   function triggerFlash(pair: string, nextLive: number) {
     const prev = lastPrices[pair]
@@ -199,11 +241,9 @@ export const useDashboardStore = defineStore('dashboard', () => {
   async function checkSession() {
     try {
       const res = await api.me()
-      authenticated.value = res.authenticated
-      username.value = res.username
+      applySessionState(res)
     } catch {
-      authenticated.value = false
-      username.value = null
+      clearSessionState()
     } finally {
       checkedAuth.value = true
     }
@@ -211,10 +251,11 @@ export const useDashboardStore = defineStore('dashboard', () => {
 
   async function login(user: string, pass: string) {
     const res = await api.login(user, pass)
-    authenticated.value = res.authenticated
-    username.value = res.username
-    await fetchOverview()
-    connectWs()
+    applySessionState(res)
+    if (hasPermission('overview:view')) {
+      await fetchOverview()
+      connectWs()
+    }
   }
 
   async function logout() {
@@ -222,22 +263,29 @@ export const useDashboardStore = defineStore('dashboard', () => {
     try {
       await api.logout()
     } finally {
-      authenticated.value = false
-      username.value = null
-      overview.value = null
+      clearSessionState()
     }
   }
 
   async function fetchOverview() {
+    if (!hasPermission('overview:view')) {
+      overview.value = null
+      return
+    }
     loadingOverview.value = true
     try {
       const data = await api.overview()
       overview.value = mergeOverviewWithDirectCache(data)
       recordPriceTicks(overview.value.market.pairs)
     } catch (err) {
-      if ((err as ApiError).status === 401) {
-        authenticated.value = false
+      const status = (err as ApiError).status
+      if (status === 401) {
+        clearSessionState()
         disconnectWs()
+      } else if (status === 403) {
+        overview.value = null
+        disconnectWs()
+        return
       }
       throw err
     } finally {
@@ -247,7 +295,7 @@ export const useDashboardStore = defineStore('dashboard', () => {
 
   function connectWs() {
     disconnectWs()
-    if (!authenticated.value) return
+    if (!authenticated.value || !hasPermission('overview:view')) return
 
     // 1. 启动浏览器直连 Gate 永续 WebSocket（60fps requestAnimationFrame 零中转极速行情）
     directClient = new GateDirectWsClient((patches, stats) => {
@@ -255,7 +303,7 @@ export const useDashboardStore = defineStore('dashboard', () => {
     })
     directClient.start()
 
-    // 2. 启动本地后台 /ws/live（负责 SQLite 持仓、进程心跳、330/60 通道校准及直连断线时的 30fps 兜底）
+    // 2. 启动本地后台 /ws/live（负责数据库持仓、进程心跳、330/60 通道校准及直连断线时的 30fps 兜底）
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
     const url = `${proto}//${window.location.host}/ws/live`
     let opened = false
@@ -274,7 +322,6 @@ export const useDashboardStore = defineStore('dashboard', () => {
           }
         } else if (msg.type === 'tick' && msg.data && overview.value) {
           if (msg.data.latest_candles) {
-            // 无论是否直连，同步后端最新 4h K 线基准时间戳，并用直连最新价校准收盘价
             const mergedCandles: Record<string, LiveCandle> = {}
             for (const [pair, bar] of Object.entries<LiveCandle>(msg.data.latest_candles)) {
               const cachedLive = directStream.value.connected ? directPairCache[pair]?.live : undefined
@@ -291,7 +338,6 @@ export const useDashboardStore = defineStore('dashboard', () => {
             }
             latestCandles.value = mergedCandles
           }
-          // 仅当浏览器直连 Gate WS 未就绪时，采用后端 30fps 推送作为兜底
           if (!directStream.value.connected) {
             overview.value = {
               ...overview.value,
@@ -300,7 +346,6 @@ export const useDashboardStore = defineStore('dashboard', () => {
             }
             recordPriceTicks(msg.data.market.pairs)
           } else {
-            // 直连活跃时仍更新后台流状态元信息
             overview.value.market.stream = msg.data.market.stream
           }
         }
@@ -311,13 +356,17 @@ export const useDashboardStore = defineStore('dashboard', () => {
     ws.onclose = async (ev) => {
       wsConnected.value = false
       if (ev.code === 4401) {
-        authenticated.value = false
+        clearSessionState()
+        return
+      }
+      if (ev.code === 4403) {
+        disconnectWs()
         return
       }
       if (!opened && authenticated.value) {
         await checkSession()
       }
-      if (authenticated.value) {
+      if (authenticated.value && hasPermission('overview:view')) {
         reconnectTimer = window.setTimeout(() => connectWs(), 2500)
       }
     }
@@ -369,12 +418,17 @@ export const useDashboardStore = defineStore('dashboard', () => {
     checkedAuth,
     authenticated,
     username,
+    currentUser,
+    permissions,
+    isSuperuser,
     overview,
     wsConnected,
     loadingOverview,
     priceFlash,
     latestCandles,
     directStream,
+    hasPermission,
+    hasAnyPermission,
     seedLatestCandle,
     checkSession,
     login,

@@ -17,11 +17,12 @@
         <div class="text-xs text-slate-400 num-mono bg-slate-900/70 rounded p-2.5 mb-4 truncate">
           {{ services?.bot.latest_heartbeat || '暂无心跳记录' }}
         </div>
-        <div class="flex flex-wrap gap-2">
+        <div v-if="canControlService" class="flex flex-wrap gap-2">
           <el-button type="success" size="small" :disabled="services?.bot.running" :loading="busy === 'bot-start'" @click="control('bot', 'start')">启动引擎</el-button>
           <el-button type="warning" size="small" :disabled="!services?.bot.running" :loading="busy === 'bot-restart'" @click="control('bot', 'restart')">安全重启</el-button>
           <el-button type="danger" size="small" :disabled="!services?.bot.running" :loading="busy === 'bot-stop'" @click="control('bot', 'stop')">停止引擎</el-button>
         </div>
+        <div v-else class="text-[11px] text-slate-500">当前账号仅可查看引擎运行状态，无启停控制权限。</div>
       </div>
 
       <div class="terminal-card p-5">
@@ -39,12 +40,15 @@
         <div class="text-xs text-slate-400 num-mono bg-slate-900/70 rounded p-2.5 mb-4 truncate">
           {{ services?.monitor.latest_sent || '暂无发信记录' }}
         </div>
-        <div class="flex flex-wrap items-center gap-2">
-          <el-button type="success" size="small" :disabled="services?.monitor.running" :loading="busy === 'monitor-start'" @click="control('monitor', 'start')">启动监控</el-button>
-          <el-button type="warning" size="small" :disabled="!services?.monitor.running" :loading="busy === 'monitor-restart'" @click="control('monitor', 'restart')">重启监控</el-button>
-          <el-button type="danger" size="small" :disabled="!services?.monitor.running" :loading="busy === 'monitor-stop'" @click="control('monitor', 'stop')">停止监控</el-button>
-          <el-button type="primary" plain size="small" :loading="sendingMail" @click="handleTestEmail">立即发测试邮件</el-button>
+        <div v-if="canControlService || canSendTestEmail" class="flex flex-wrap items-center gap-2">
+          <template v-if="canControlService">
+            <el-button type="success" size="small" :disabled="services?.monitor.running" :loading="busy === 'monitor-start'" @click="control('monitor', 'start')">启动监控</el-button>
+            <el-button type="warning" size="small" :disabled="!services?.monitor.running" :loading="busy === 'monitor-restart'" @click="control('monitor', 'restart')">重启监控</el-button>
+            <el-button type="danger" size="small" :disabled="!services?.monitor.running" :loading="busy === 'monitor-stop'" @click="control('monitor', 'stop')">停止监控</el-button>
+          </template>
+          <el-button v-if="canSendTestEmail" type="primary" plain size="small" :loading="sendingMail" @click="handleTestEmail">立即发测试邮件</el-button>
         </div>
+        <div v-else class="text-[11px] text-slate-500">当前账号无邮件监控控制或测试发信权限。</div>
       </div>
     </div>
 
@@ -54,12 +58,14 @@
         <div class="flex items-center justify-between mb-4">
           <div>
             <h3 class="text-base font-semibold text-slate-100">P5 策略参数配置（config.turtle-p5.json）</h3>
-            <p class="text-xs text-slate-400 mt-0.5">修改保存后需重启模拟引擎生效；系统底层硬锁 dry_run = true，杜绝误切实盘。</p>
+            <p class="text-xs text-slate-400 mt-0.5">
+              {{ canEditConfig ? '修改保存后需重启模拟引擎生效；系统底层硬锁 dry_run = true，杜绝误切实盘。' : '当前账号仅具只读查看权限，如需调整策略参数请联系管理员授权。' }}
+            </p>
           </div>
           <el-tag type="success" effect="plain">DRY-RUN 安全锁</el-tag>
         </div>
 
-        <el-form :model="form" label-position="top" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-x-4">
+        <el-form :model="form" label-position="top" :disabled="!canEditConfig" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-x-4">
           <el-form-item label="入场通道周期 (4h 根数)">
             <el-input-number v-model="form.channel_entry_period" :min="20" :max="359" class="!w-full" />
           </el-form-item>
@@ -88,13 +94,13 @@
         </el-form>
 
         <div class="mt-2 flex items-center gap-3">
-          <el-button type="primary" :loading="savingConfig" @click="saveConfig">保存策略参数</el-button>
+          <el-button v-if="canEditConfig" type="primary" :loading="savingConfig" @click="saveConfig">保存策略参数</el-button>
           <span class="text-xs text-slate-400">当前推荐默认值：330/60 · 3 仓 · 5x · 风险 0.03 · 复利开启</span>
         </div>
       </div>
 
       <div class="terminal-card p-5">
-        <h3 class="text-base font-semibold text-slate-100 mb-3">修改管理员登录密码</h3>
+        <h3 class="text-base font-semibold text-slate-100 mb-3">修改本人登录密码</h3>
         <el-form label-position="top">
           <el-form-item label="当前密码">
             <el-input v-model="pwdForm.old_password" type="password" show-password placeholder="输入当前密码" />
@@ -110,8 +116,8 @@
       </div>
     </div>
 
-    <!-- 操作审计日志 -->
-    <div class="terminal-card p-5">
+    <!-- 操作审计日志（需 audit:view 权限可见） -->
+    <div v-if="canViewAudits" class="terminal-card p-5">
       <h3 class="text-base font-semibold text-slate-100 mb-3">近期后台操作审计日志</h3>
       <el-table :data="audits" style="width: 100%" size="small">
         <el-table-column prop="time" label="北京时间" width="175" />
@@ -127,11 +133,17 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { api, type TurtleP5Params } from '../api/client'
+import { api, type OverviewPayload, type TurtleP5Params } from '../api/client'
 import { useDashboardStore } from '../stores/dashboard'
 
 const store = useDashboardStore()
-const services = computed(() => store.overview?.services)
+const localServices = ref<OverviewPayload['services'] | null>(null)
+const services = computed(() => localServices.value ?? store.overview?.services)
+
+const canControlService = computed(() => store.hasPermission('service:control'))
+const canEditConfig = computed(() => store.hasPermission('config:edit'))
+const canSendTestEmail = computed(() => store.hasPermission('monitor:test_email'))
+const canViewAudits = computed(() => store.hasPermission('audit:view'))
 
 const form = reactive<TurtleP5Params>({
   channel_entry_period: 330,
@@ -156,6 +168,7 @@ async function loadConfig() {
   const data = await api.config()
   Object.assign(form, data.p5.turtle_p5)
   smtpInfo.value = data.smtp
+  if (data.services) localServices.value = data.services
   audits.value = data.audits || []
 }
 
@@ -173,8 +186,11 @@ async function control(target: 'bot' | 'monitor', action: 'start' | 'stop' | 're
   }
   busy.value = `${target}-${action}`
   try {
-    await api.controlService(target, action)
-    await store.fetchOverview()
+    const res = await api.controlService(target, action)
+    if (res.services) localServices.value = res.services
+    if (store.hasPermission('overview:view')) {
+      await store.fetchOverview()
+    }
     await loadConfig()
     ElMessage.success(`已执行：${actText} ${label}`)
   } catch (err: any) {
@@ -189,7 +205,9 @@ async function saveConfig() {
   try {
     const res = await api.updateP5Config({ ...form })
     await loadConfig()
-    await store.fetchOverview()
+    if (store.hasPermission('overview:view')) {
+      await store.fetchOverview()
+    }
     ElMessage.success(res.note)
   } catch (err: any) {
     ElMessage.error(err?.message || '参数校验失败')
@@ -227,7 +245,7 @@ async function handleChangePassword() {
     pwdForm.new_password = ''
     pwdForm.confirm_password = ''
     await loadConfig()
-    ElMessage.success('管理员密码已更新，当前会话已自动刷新')
+    ElMessage.success('登录密码已更新，当前会话已自动刷新')
   } catch (err: any) {
     ElMessage.error(err?.message || '修改密码失败')
   } finally {

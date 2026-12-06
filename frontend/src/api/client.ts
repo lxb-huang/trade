@@ -1,3 +1,87 @@
+export interface AuthUserInfo {
+  id: number
+  username: string
+  display_name: string
+  role: string
+  role_label: string
+  is_superuser: boolean
+  is_active: boolean
+  permissions: string[]
+  permission_count: number
+  notes: string
+  last_login_at: string | null
+  last_login_ip: string | null
+  created_by: string
+  created_at: string
+  updated_at: string
+}
+
+export interface AuthSessionResponse {
+  authenticated: boolean
+  username: string | null
+  user: AuthUserInfo | null
+  permissions: string[]
+  is_superuser: boolean
+}
+
+export interface PermissionItem {
+  code: string
+  label: string
+  type: 'module' | 'action'
+  description: string
+  depends_on: string | null
+}
+
+export interface PermissionModule {
+  module: string
+  label: string
+  description: string
+  permissions: PermissionItem[]
+}
+
+export interface RolePreset {
+  code: string
+  label: string
+  description: string
+  is_superuser: boolean
+  permissions: string[]
+}
+
+export interface PermissionCatalog {
+  modules: PermissionModule[]
+  roles: RolePreset[]
+  all_permissions: string[]
+}
+
+export interface UsersListResponse {
+  storage_backend: string
+  total: number
+  filtered_total: number
+  active_count: number
+  superuser_count: number
+  items: AuthUserInfo[]
+}
+
+export interface CreateUserPayload {
+  username: string
+  password: string
+  display_name: string
+  role: string
+  is_superuser: boolean
+  permissions: string[]
+  is_active: boolean
+  notes: string
+}
+
+export interface UpdateUserPayload {
+  display_name?: string
+  role?: string
+  is_superuser?: boolean
+  permissions?: string[]
+  is_active?: boolean
+  notes?: string
+}
+
 export interface OpenPosition {
   id: number
   pair: string
@@ -255,9 +339,9 @@ export interface BacktestRunCreatePayload {
 }
 
 export const api = {
-  me: () => request<{ authenticated: boolean; username: string | null }>('/api/auth/me'),
+  me: () => request<AuthSessionResponse>('/api/auth/me'),
   login: (username: string, password: string) =>
-    request<{ authenticated: boolean; username: string }>('/api/auth/login', {
+    request<AuthSessionResponse>('/api/auth/login', {
       method: 'POST',
       body: JSON.stringify({ username, password }),
     }),
@@ -266,6 +350,42 @@ export const api = {
     request<{ ok: boolean; message: string }>('/api/auth/change-password', {
       method: 'POST',
       body: JSON.stringify({ old_password, new_password }),
+    }),
+  permissions: () => request<PermissionCatalog>('/api/permissions'),
+  users: (params?: { keyword?: string; role?: string; status?: string }) => {
+    const q = new URLSearchParams()
+    if (params?.keyword) q.set('keyword', params.keyword)
+    if (params?.role) q.set('role', params.role)
+    if (params?.status) q.set('status', params.status)
+    const qs = q.toString()
+    return request<UsersListResponse>(`/api/users${qs ? `?${qs}` : ''}`)
+  },
+  createUser: (payload: CreateUserPayload) =>
+    request<AuthUserInfo>('/api/users', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateUser: (userId: number, payload: UpdateUserPayload) =>
+    request<AuthUserInfo>(`/api/users/${userId}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  updateUserPermissions: (
+    userId: number,
+    payload: { role: string; is_superuser: boolean; permissions: string[] },
+  ) =>
+    request<AuthUserInfo>(`/api/users/${userId}/permissions`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  resetUserPassword: (userId: number, new_password: string) =>
+    request<{ ok: boolean; user: AuthUserInfo; message: string }>(`/api/users/${userId}/reset-password`, {
+      method: 'POST',
+      body: JSON.stringify({ new_password }),
+    }),
+  deleteUser: (userId: number) =>
+    request<{ ok: boolean; deleted_id: number; username: string }>(`/api/users/${userId}`, {
+      method: 'DELETE',
     }),
   overview: () => request<OverviewPayload>('/api/overview'),
   refreshMarket: () => request<{ ok: boolean; updated_at: string }>('/api/market/refresh', { method: 'POST' }),
@@ -304,7 +424,14 @@ export const api = {
       `/api/logs?${q.toString()}`,
     )
   },
-  config: () => request<{ p5: any; smtp: any; audits: any[] }>('/api/config'),
+  config: () =>
+    request<{
+      p5: any
+      smtp: any
+      services: OverviewPayload['services']
+      audits: any[]
+      can_view_audits: boolean
+    }>('/api/config'),
   updateP5Config: (params: TurtleP5Params) =>
     request<{ ok: boolean; p5: any; note: string }>('/api/config/p5', {
       method: 'PUT',
