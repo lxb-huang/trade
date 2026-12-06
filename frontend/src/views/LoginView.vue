@@ -3,7 +3,7 @@
     <!-- LUMEN 微观能量网络交互式背景特效 -->
     <LumenNetworkBg :card-hovered="cardHovered" />
 
-    <!-- LUMEN 玻璃态光晕登录卡 -->
+    <!-- LUMEN 玻璃态光晕登录卡（纯原生轻量组件，首屏不阻塞加载 Element Plus） -->
     <div
       class="lumen-login-card relative z-20 w-full max-w-[420px] p-8"
       @mouseenter="cardHovered = true"
@@ -29,38 +29,68 @@
 
       <div class="lumen-energy-bar mb-6"><b></b></div>
 
-      <el-alert
+      <div
         v-if="errorMsg"
-        :title="errorMsg"
-        type="error"
-        show-icon
-        :closable="false"
-        class="mb-4 !bg-rose-950/60 !border-rose-500/40"
-      />
+        class="mb-4 px-3.5 py-2.5 rounded-lg bg-rose-950/60 border border-rose-500/40 text-rose-300 text-xs flex items-center gap-2"
+      >
+        <svg class="w-4 h-4 shrink-0 text-rose-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <circle cx="12" cy="12" r="10" />
+          <line x1="12" y1="8" x2="12" y2="12" />
+          <line x1="12" y1="16" x2="12.01" y2="16" />
+        </svg>
+        <span>{{ errorMsg }}</span>
+      </div>
 
-      <el-form @submit.prevent="handleSubmit" label-position="top" class="lumen-form">
-        <el-form-item label="后台管理账号">
-          <el-input
-            v-model="username"
-            placeholder="请输入用户名（如 admin）"
-            size="large"
-            autocomplete="username"
-            :prefix-icon="User"
-          />
-        </el-form-item>
+      <form @submit.prevent="handleSubmit" class="space-y-4">
+        <div>
+          <label class="block text-xs tracking-[0.08em] text-[rgba(215,232,255,0.72)] mb-2">后台管理账号</label>
+          <div class="lumen-input-box">
+            <svg class="w-4 h-4 text-slate-400 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+              <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" />
+              <circle cx="12" cy="7" r="4" />
+            </svg>
+            <input
+              v-model="username"
+              type="text"
+              placeholder="请输入用户名（如 admin）"
+              autocomplete="username"
+              class="lumen-native-input"
+            />
+          </div>
+        </div>
 
-        <el-form-item label="登录密码">
-          <el-input
-            v-model="password"
-            type="password"
-            placeholder="请输入登录密码"
-            size="large"
-            show-password
-            autocomplete="current-password"
-            :prefix-icon="Lock"
-            @keyup.enter="handleSubmit"
-          />
-        </el-form-item>
+        <div>
+          <label class="block text-xs tracking-[0.08em] text-[rgba(215,232,255,0.72)] mb-2">登录密码</label>
+          <div class="lumen-input-box">
+            <svg class="w-4 h-4 text-slate-400 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+              <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+              <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+            </svg>
+            <input
+              v-model="password"
+              :type="showPwd ? 'text' : 'password'"
+              placeholder="请输入登录密码"
+              autocomplete="current-password"
+              class="lumen-native-input"
+              @keyup.enter="handleSubmit"
+            />
+            <button
+              type="button"
+              tabindex="-1"
+              class="text-slate-400 hover:text-cyan-300 transition-colors p-1"
+              @click="showPwd = !showPwd"
+            >
+              <svg v-if="!showPwd" class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
+                <circle cx="12" cy="12" r="3" />
+              </svg>
+              <svg v-else class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24" />
+                <line x1="1" y1="1" x2="23" y2="23" />
+              </svg>
+            </button>
+          </div>
+        </div>
 
         <button
           type="submit"
@@ -70,7 +100,7 @@
           <span v-if="submitting">正在校验身份与权限矩阵...</span>
           <span v-else>接入量子控制台</span>
         </button>
-      </el-form>
+      </form>
 
       <div class="mt-6 pt-4 border-t border-white/10 flex items-center justify-between text-[11px] text-slate-300/60 tracking-wider">
         <span>PostgreSQL RBAC · scrypt</span>
@@ -82,13 +112,13 @@
 
 <script setup lang="ts">
 import { ref } from 'vue'
-import { Lock, User } from '@element-plus/icons-vue'
 import LumenNetworkBg from '../components/LumenNetworkBg.vue'
 import { useDashboardStore } from '../stores/dashboard'
 
 const store = useDashboardStore()
 const username = ref('admin')
 const password = ref('')
+const showPwd = ref(false)
 const submitting = ref(false)
 const errorMsg = ref('')
 const cardHovered = ref(false)
@@ -235,36 +265,49 @@ async function handleSubmit() {
   }
 }
 
-.lumen-form :deep(.el-form-item__label) {
-  color: rgba(215, 232, 255, 0.72);
-  font-size: 12px;
-  letter-spacing: 0.08em;
-}
-
-.lumen-form :deep(.el-input__wrapper) {
+.lumen-input-box {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 42px;
+  padding: 0 12px;
   background: rgba(6, 10, 24, 0.52);
   box-shadow: 0 0 0 1px rgba(180, 210, 255, 0.16) inset;
   border-radius: 12px;
   transition: box-shadow 0.25s ease, background-color 0.25s ease;
 }
 
-.lumen-form :deep(input:-webkit-autofill),
-.lumen-form :deep(input:-webkit-autofill:hover),
-.lumen-form :deep(input:-webkit-autofill:focus) {
-  -webkit-text-fill-color: #eef6ff !important;
-  -webkit-box-shadow: 0 0 0 1000px rgba(8, 12, 28, 0.92) inset !important;
-  transition: background-color 9999s ease-in-out 0s;
-}
-
-.lumen-form :deep(.el-input__wrapper:hover) {
+.lumen-input-box:hover {
   box-shadow: 0 0 0 1px rgba(96, 240, 255, 0.45) inset;
 }
 
-.lumen-form :deep(.el-input__wrapper.is-focus) {
+.lumen-input-box:focus-within {
   background: rgba(10, 16, 34, 0.82);
   box-shadow:
     0 0 0 1px rgba(96, 240, 255, 0.85) inset,
     0 0 18px -4px rgba(96, 240, 255, 0.45);
+}
+
+.lumen-native-input {
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+  border: none;
+  outline: none;
+  color: #eef6ff;
+  font-size: 14px;
+}
+
+.lumen-native-input::placeholder {
+  color: rgba(148, 163, 184, 0.65);
+}
+
+.lumen-native-input:-webkit-autofill,
+.lumen-native-input:-webkit-autofill:hover,
+.lumen-native-input:-webkit-autofill:focus {
+  -webkit-text-fill-color: #eef6ff !important;
+  -webkit-box-shadow: 0 0 0 1000px rgba(8, 12, 28, 0.92) inset !important;
+  transition: background-color 9999s ease-in-out 0s;
 }
 
 .lumen-submit-btn {
