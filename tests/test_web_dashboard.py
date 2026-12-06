@@ -236,6 +236,86 @@ class WebDashboardTest(unittest.TestCase):
             overridden = backtest_service.get_backtest_reports()
             self.assertEqual(overridden["p5_windows"], {"marker": "pvc_override"})
 
+    def test_backtest_runs_db_seed_filter_create_detail_and_delete(self) -> None:
+        from web.services import backtest_service, trade_service
+
+        db_file = Path(self.tmp.name) / "bt_runs.sqlite"
+        db_url = f"sqlite:///{db_file.as_posix()}"
+
+        def _dispose_test_engine() -> None:
+            eng = trade_service._sa_engines.pop(db_url, None)
+            if eng is not None:
+                eng.dispose()
+            backtest_service._schema_initialized.discard(db_url)
+            backtest_service._active_run_id = None
+
+        self.addCleanup(_dispose_test_engine)
+        self.client.post("/api/auth/login", json={"username": "admin", "password": "StrongPass123!"})
+
+        with patch.dict(os.environ, {"P5_DB_URL": db_url}):
+            # 1. 自动建表并幂等导入 7 方案审计基准
+            res = self.client.get("/api/backtests/runs")
+            self.assertEqual(res.status_code, 200)
+            body = res.json()
+            self.assertEqual(body["storage_backend"], "sqlite")
+            self.assertEqual(body["total"], 7)
+
+            # 2. 按策略和关键词过滤
+            p5_only = self.client.get("/api/backtests/runs?strategy=RustTurtlePortfolioP5&keyword=330/60").json()
+            self.assertEqual(p5_only["total"], 1)
+            seed_id = p5_only["items"][0]["id"]
+            self.assertTrue(p5_only["items"][0]["has_charts"])
+
+            # 3. 详情接口返回 JSONB/JSON 参数与月度收益图表数据
+            detail = self.client.get(f"/api/backtests/runs/{seed_id}").json()
+            self.assertEqual(detail["params"]["channel_entry_period"], 330)
+            self.assertGreater(len(detail["detail"]["monthly_closed_pnl"]), 0)
+
+            # 4. 禁止删除系统预置基准
+            self.assertEqual(self.client.delete(f"/api/backtests/runs/{seed_id}").status_code, 400)
+
+            # 5. 非法参数（退出 > 入场）返回 422
+            bad = self.client.post(
+                "/api/backtests/runs",
+                json={"name": "bad", "start_date": "20260101", "end_date": "20260601", "channel_entry_period": 50, "channel_exit_period": 80},
+            )
+            self.assertEqual(bad.status_code, 422)
+
+            # 6. 合法发起新回测（Mock 后台工作线程），写入数据库并可检索和删除
+            with patch.object(backtest_service, "_execute_backtest_worker", lambda run_id, req, url: None):
+                created = self.client.post(
+                    "/api/backtests/runs",
+                    json={
+                        "name": "P5 280/60 测试",
+                        "start_date": "20260101",
+                        "end_date": "20260601",
+                        "channel_entry_period": 280,
+                        "channel_exit_period": 60,
+                        "risk_fraction": 0.025,
+                        "notes": "unittest",
+                    },
+                )
+            self.assertEqual(created.status_code, 200)
+            new_id = created.json()["id"]
+            self.assertEqual(created.json()["status"], "running")
+
+            # 模拟回测完成后可正常删除
+            backtest_service._update_run_result(
+                db_url=db_url,
+                run_id=new_id,
+                status="completed",
+                metrics={"net_return_pct": 88.5, "net_usdt": 885.0, "max_dd_pct": 14.2, "return_dd_ratio": 6.23, "profit_factor": 3.1, "win_rate_pct": 52.0, "trades_count": 12, "peak_positions": 3},
+                detail={"monthly_closed_pnl": [{"month": "2026-02", "trades": 3, "net_usdt": 300.0}], "per_pair": []},
+                duration_sec=12.5,
+            )
+            backtest_service._active_run_id = None
+            fetched = self.client.get(f"/api/backtests/runs/{new_id}").json()
+            self.assertEqual(fetched["status"], "completed")
+            self.assertAlmostEqual(fetched["net_return_pct"], 88.5)
+            deleted = self.client.delete(f"/api/backtests/runs/{new_id}")
+            self.assertEqual(deleted.status_code, 200)
+            self.assertEqual(self.client.get(f"/api/backtests/runs/{new_id}").status_code, 404)
+
 
 if __name__ == "__main__":
     unittest.main()

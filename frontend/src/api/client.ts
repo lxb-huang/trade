@@ -180,6 +180,80 @@ async function request<T>(url: string, options: RequestInit = {}): Promise<T> {
   return data as T
 }
 
+export interface BacktestRunItem {
+  id: number
+  run_key: string
+  name: string
+  strategy: string
+  exchange: string
+  timeframe: string
+  timerange: string
+  source: 'seed_baseline' | 'dashboard_run' | 'cli_import' | string
+  status: 'running' | 'completed' | 'failed'
+  params: Record<string, any>
+  net_return_pct: number | null
+  net_usdt: number | null
+  max_dd_pct: number | null
+  return_dd_ratio: number | null
+  profit_factor: number | null
+  win_rate_pct: number | null
+  trades_count: number | null
+  peak_positions: number | null
+  error_message: string | null
+  notes: string
+  created_by: string
+  created_at: string
+  finished_at: string | null
+  duration_sec: number | null
+  has_charts: boolean
+}
+
+export interface BacktestRunDetail extends BacktestRunItem {
+  detail: {
+    starting_balance_usdt?: number
+    final_balance_usdt?: number
+    wins?: number
+    losses?: number
+    trading_fees_usdt?: number
+    funding_fees_usdt?: number
+    per_pair?: Array<{ pair: string; trades: number; net_usdt: number; win_rate_pct: number }>
+    monthly_closed_pnl?: Array<{ month: string; trades: number; net_usdt: number }>
+    trades_preview?: Array<{
+      pair: string
+      side: string
+      open_date: string
+      close_date: string
+      open_rate: number
+      close_rate: number
+      stake_amount: number
+      profit_abs: number
+      profit_pct: number
+      exit_reason: string
+    }>
+    log_tail?: string[]
+    windows?: Record<string, any>
+  }
+}
+
+export interface BacktestRunCreatePayload {
+  name: string
+  strategy: string
+  start_date: string
+  end_date: string
+  channel_entry_period: number
+  channel_exit_period: number
+  portfolio_cap: number
+  risk_fraction: number
+  max_notional_fraction: number
+  max_total_notional_fraction: number
+  research_leverage: number
+  compound_wallet: boolean
+  fee: number
+  starting_balance: number
+  auto_download_data: boolean
+  notes: string
+}
+
 export const api = {
   me: () => request<{ authenticated: boolean; username: string | null }>('/api/auth/me'),
   login: (username: string, password: string) =>
@@ -197,6 +271,27 @@ export const api = {
   refreshMarket: () => request<{ ok: boolean; updated_at: string }>('/api/market/refresh', { method: 'POST' }),
   chart: (symbol: string) => request<ChartPayload>(`/api/charts/${encodeURIComponent(symbol)}`),
   backtests: () => request<any>('/api/backtests'),
+  backtestRuns: (params?: { strategy?: string; status?: string; keyword?: string; limit?: number }) => {
+    const q = new URLSearchParams()
+    if (params?.strategy) q.set('strategy', params.strategy)
+    if (params?.status) q.set('status', params.status)
+    if (params?.keyword) q.set('keyword', params.keyword)
+    if (params?.limit) q.set('limit', String(params.limit))
+    const qs = q.toString()
+    return request<{ storage_backend: string; total: number; running_id: number | null; items: BacktestRunItem[] }>(
+      `/api/backtests/runs${qs ? `?${qs}` : ''}`,
+    )
+  },
+  backtestRunDetail: (runId: number) => request<BacktestRunDetail>(`/api/backtests/runs/${runId}`),
+  createBacktestRun: (payload: BacktestRunCreatePayload) =>
+    request<BacktestRunDetail>('/api/backtests/runs', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteBacktestRun: (runId: number) =>
+    request<{ ok: boolean; deleted_id: number; name: string }>(`/api/backtests/runs/${runId}`, {
+      method: 'DELETE',
+    }),
   logs: (params: { source: 'bot' | 'monitor'; limit: number; hide_heartbeat: boolean; level: string; keyword: string }) => {
     const q = new URLSearchParams({
       source: params.source,

@@ -73,8 +73,8 @@ spec:
               cpu: 100m
               memory: 192Mi
             limits:
-              cpu: 1000m
-              memory: 1Gi
+              cpu: 1500m
+              memory: 2Gi
           readinessProbe:
             httpGet:
               path: /api/auth/me

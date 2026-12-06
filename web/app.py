@@ -15,7 +15,15 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from web.auth import COOKIE_NAME, SESSION_TTL_SECONDS, auth_manager, require_user
-from web.services.backtest_service import get_backtest_reports
+from web.services.backtest_service import (
+    BacktestRunCreateRequest,
+    delete_backtest_run,
+    ensure_backtest_schema_and_seed,
+    get_backtest_reports,
+    get_backtest_run_detail,
+    list_backtest_runs,
+    start_backtest_run,
+)
 from web.services.config_service import (
     TurtleP5ParamsUpdate,
     read_p5_config,
@@ -56,6 +64,10 @@ async def _slow_sync_loop() -> None:
 async def lifespan(_: FastAPI):
     slow_task: asyncio.Task | None = None
     if os.environ.get("P5_DASHBOARD_SKIP_MARKET_LOOP") != "1":
+        try:
+            await asyncio.to_thread(ensure_backtest_schema_and_seed)
+        except Exception:
+            pass
         market_service.start()
         slow_task = asyncio.create_task(_slow_sync_loop())
     try:
@@ -228,6 +240,60 @@ async def api_chart(symbol: str, _: str = Depends(require_user)):
 @app.get("/api/backtests")
 async def api_backtests(_: str = Depends(require_user)):
     return await asyncio.to_thread(get_backtest_reports)
+
+
+@app.get("/api/backtests/runs")
+async def api_list_backtest_runs(
+    strategy: str = Query(default=""),
+    status: str = Query(default=""),
+    keyword: str = Query(default=""),
+    limit: int = Query(default=100, ge=1, le=200),
+    _: str = Depends(require_user),
+):
+    return await asyncio.to_thread(list_backtest_runs, strategy, status, keyword, limit)
+
+
+@app.get("/api/backtests/runs/{run_id}")
+async def api_get_backtest_run(run_id: int, _: str = Depends(require_user)):
+    detail = await asyncio.to_thread(get_backtest_run_detail, run_id)
+    if detail is None:
+        raise HTTPException(status_code=404, detail=f"未找到回测记录 #{run_id}")
+    return detail
+
+
+@app.post("/api/backtests/runs")
+async def api_create_backtest_run(
+    payload: BacktestRunCreateRequest,
+    request: Request,
+    user: str = Depends(require_user),
+):
+    try:
+        run = await asyncio.to_thread(start_backtest_run, payload, user)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    auth_manager.record_audit(
+        user,
+        "start_backtest_run",
+        f"id={run['id']} name={payload.name} range={payload.start_date}-{payload.end_date} E={payload.channel_entry_period}/X={payload.channel_exit_period}",
+        _client_ip(request),
+    )
+    return run
+
+
+@app.delete("/api/backtests/runs/{run_id}")
+async def api_delete_backtest_run(
+    run_id: int,
+    request: Request,
+    user: str = Depends(require_user),
+):
+    try:
+        res = await asyncio.to_thread(delete_backtest_run, run_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    auth_manager.record_audit(user, "delete_backtest_run", f"id={run_id}", _client_ip(request))
+    return res
 
 
 @app.get("/api/logs")
