@@ -49,13 +49,16 @@ spec:
             - "8080"
           ports:
             - containerPort: 8080
-              hostPort: 80
+              hostIP: 127.0.0.1
+              hostPort: 18080
               name: http
           env:
             - name: P5_DATA_DIR
               value: /app/shared
             - name: P5_K8S_NAMESPACE
               value: p5-quant
+            - name: DASHBOARD_COOKIE_SECURE
+              value: "1"
             - name: P5_DB_URL
               valueFrom:
                 secretKeyRef:

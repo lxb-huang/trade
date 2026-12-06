@@ -252,6 +252,6 @@ jobs:
           k3s kubectl -n "${NS}" get pods -o wide
           echo "=== Dashboard Local Health Check ==="
           sleep 2
-          curl -fsS http://127.0.0.1/api/auth/me
+          curl -fsS http://127.0.0.1:18080/api/auth/me
           echo ""
           EOF
