@@ -12,6 +12,8 @@
 /user_data/.dashboard-audit.jsonl
 /frontend/node_modules/
 /frontend/dist/
+/frontend/.yarn/
+/frontend/.pnp.*
 __pycache__/
 /.idea/
 /scratch/

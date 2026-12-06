@@ -4,6 +4,9 @@
 target/
 frontend/node_modules/
 frontend/dist/
+frontend/.yarn/
+frontend/.pnp.*
+frontend/yarn.lock
 __pycache__/
 *.pyc
 user_data/data/
