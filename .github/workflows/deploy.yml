@@ -2,13 +2,12 @@ name: CI Build & Auto Deploy P5 Quant (K3s + PostgreSQL)
 
 on:
   push:
-    branches:
-      - feat_p5
-      - main
+    tags:
+      - 'v[0-9]*.[0-9]*.[0-9]*'
   workflow_dispatch:
     inputs:
       force_restart_all:
-        description: "强制滚动更新全部 3 个 K8s 服务（p5-bot / p5-monitor / p5-dashboard）"
+        description: "强制滚动更新全部 4 个 K8s 服务（p5-bot / p5-monitor / p5-dashboard / p5-orderbook）"
         required: false
         default: "false"
 
@@ -24,8 +23,47 @@ env:
   IMAGE_NAME: ghcr.io/${{ github.repository }}
 
 jobs:
+  verify-release-tag:
+    name: Verify Release Tag on main
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate tag format and main branch ancestry
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            if [ "${{ github.ref_name }}" != "main" ]; then
+              echo "::error::手动触发部署仅允许在 main 分支执行，当前分支: ${{ github.ref_name }}"
+              exit 1
+            fi
+            echo "Manual workflow_dispatch on main branch verified."
+            exit 0
+          fi
+
+          TAG_NAME="${{ github.ref_name }}"
+          echo "Validating tag: ${TAG_NAME} (commit: ${GITHUB_SHA})"
+
+          # 1. 严格校验 tag 格式为 v<主版本>.<次版本>.<修订号>，例如 v26.0.0
+          if ! echo "${TAG_NAME}" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::Tag 格式不符合规范（要求如 v26.0.0），当前为: ${TAG_NAME}"
+            exit 1
+          fi
+
+          # 2. 校验该 tag 指向的提交必须位于主干分支 origin/main 上
+          git fetch origin main:refs/remotes/origin/main
+          if ! git merge-base --is-ancestor "${GITHUB_SHA}" refs/remotes/origin/main; then
+            echo "::error::Tag ${TAG_NAME} (${GITHUB_SHA}) 不在主干分支 main 上，拒绝构建与部署！"
+            exit 1
+          fi
+
+          echo "Verified: tag ${TAG_NAME} matches vX.Y.Z and is on main branch."
+
   ci-test:
     name: Rust & Python Unit Tests (Ubuntu 26.04)
+    needs: verify-release-tag
     runs-on: ubuntu-26.04
     steps:
       - name: Checkout repository
@@ -82,8 +120,13 @@ jobs:
           LOWER_REPO=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
           SHORT_SHA=$(echo "${{ github.sha }}" | cut -c1-8)
           echo "repo=${LOWER_REPO}" >> "$GITHUB_OUTPUT"
-          echo "image_tag=ghcr.io/${LOWER_REPO}:sha-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "sha_tag=ghcr.io/${LOWER_REPO}:sha-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
           echo "latest_tag=ghcr.io/${LOWER_REPO}:latest" >> "$GITHUB_OUTPUT"
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            echo "image_tag=ghcr.io/${LOWER_REPO}:${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "image_tag=ghcr.io/${LOWER_REPO}:sha-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -102,6 +145,7 @@ jobs:
           push: true
           tags: |
             ${{ steps.meta.outputs.image_tag }}
+            ${{ steps.meta.outputs.sha_tag }}
             ${{ steps.meta.outputs.latest_tag }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
@@ -128,7 +172,7 @@ jobs:
         if: steps.check.outputs.ready == 'true'
         uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          fetch-depth: 0
 
       - name: Determine changed workloads
         if: steps.check.outputs.ready == 'true'
@@ -142,7 +186,14 @@ jobs:
             echo "update_orderbook=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          CHANGED=$(git diff --name-only HEAD~1 HEAD 2>/dev/null || echo "ALL")
+          PREV_TAG=$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' HEAD^ 2>/dev/null || true)
+          if [ -n "$PREV_TAG" ]; then
+            echo "Diffing against previous release tag: ${PREV_TAG}..HEAD"
+            CHANGED=$(git diff --name-only "${PREV_TAG}" HEAD 2>/dev/null || echo "ALL")
+          else
+            echo "No previous v*.*.* tag found, deploying all workloads."
+            CHANGED="ALL"
+          fi
           echo "Changed files:"
           echo "$CHANGED"
           if echo "$CHANGED" | grep -qE '^(ALL|Dockerfile|src/|Cargo\.|user_data/strategies/|user_data/config\.turtle-p5\.json|deploy/k8s/04-p5-bot\.yaml|deploy/k8s/entrypoint\.sh)'; then
