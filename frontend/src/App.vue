@@ -179,18 +179,20 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { DataAnalysis, Document, Monitor, Setting, TrendCharts, UserFilled } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 import { api, formatNumber, formatSigned } from './api/client'
 import { useDashboardStore } from './stores/dashboard'
-import LoginView from './views/LoginView.vue'
-import OverviewView from './views/OverviewView.vue'
-import ChartsView from './views/ChartsView.vue'
-import BacktestView from './views/BacktestView.vue'
-import SettingsView from './views/SettingsView.vue'
-import LogsView from './views/LogsView.vue'
-import UsersView from './views/UsersView.vue'
+
+// 按路由页动态懒加载：首屏不下载 ECharts 与 TradingView K 线引擎
+const LoginView = defineAsyncComponent(() => import('./views/LoginView.vue'))
+const OverviewView = defineAsyncComponent(() => import('./views/OverviewView.vue'))
+const ChartsView = defineAsyncComponent(() => import('./views/ChartsView.vue'))
+const BacktestView = defineAsyncComponent(() => import('./views/BacktestView.vue'))
+const SettingsView = defineAsyncComponent(() => import('./views/SettingsView.vue'))
+const LogsView = defineAsyncComponent(() => import('./views/LogsView.vue'))
+const UsersView = defineAsyncComponent(() => import('./views/UsersView.vue'))
 
 const store = useDashboardStore()
 const activeTab = ref('overview')
