@@ -18,6 +18,7 @@ const CONTRACT_TO_PAIR: Record<string, string> = {
 
 export interface DirectPairPatch {
   live?: number
+  mid?: number
   mark?: number
   change_24h_pct?: number
   bid?: number
@@ -25,6 +26,8 @@ export interface DirectPairPatch {
   ask?: number
   ask_size?: number
   spread_bps?: number
+  eventMs?: number
+  rxPerf?: number
 }
 
 export interface DirectStreamStats {
@@ -33,6 +36,7 @@ export interface DirectStreamStats {
   ticksPerSec: number
   avgGapMs: number | null
   oneWayMs: number | null
+  lastTickPerf: number
   updatedAt: string
 }
 
@@ -61,6 +65,7 @@ export class GateDirectWsClient {
   private connected = false
   private tickCount = 0
   private oneWayMs: number | null = null
+  private lastTickPerf = 0
   private pingSentPerf = 0
   private recentTickTs: number[] = []
   private onBatch: DirectBatchHandler
@@ -155,14 +160,16 @@ export class GateDirectWsClient {
         let dirty = false
 
         if (channel === 'futures.book_ticker') {
+          const nowPerf = performance.now()
           for (const it of items) {
             const pair = CONTRACT_TO_PAIR[it.s]
             if (!pair) continue
             const bid = Number(it.b)
             const ask = Number(it.a)
             if (bid > 0 && ask > 0) {
-              const mid = (bid + ask) / 2
+              const mid = Math.round(((bid + ask) / 2) * 10000) / 10000
               const spreadBps = Math.round(((ask - bid) / mid) * 1000000) / 100
+              const eventMs = Number(it.t || msg.time_ms || Date.now())
               const prev = this.pendingPatches[pair] || {}
               this.pendingPatches[pair] = {
                 ...prev,
@@ -170,18 +177,28 @@ export class GateDirectWsClient {
                 bid_size: Number(it.B || 0),
                 ask,
                 ask_size: Number(it.A || 0),
+                mid,
                 spread_bps: spreadBps,
+                eventMs: Math.max(prev.eventMs || 0, eventMs),
+                rxPerf: nowPerf,
               }
               dirty = true
             }
           }
         } else if (channel === 'futures.trades') {
+          const nowPerf = performance.now()
           for (const it of items) {
             const pair = CONTRACT_TO_PAIR[it.contract]
             const px = Number(it.price)
             if (pair && px > 0) {
+              const eventMs = Number(it.create_time_ms || msg.time_ms || Date.now())
               const prev = this.pendingPatches[pair] || {}
-              this.pendingPatches[pair] = { ...prev, live: px }
+              this.pendingPatches[pair] = {
+                ...prev,
+                live: px,
+                eventMs: Math.max(prev.eventMs || 0, eventMs),
+                rxPerf: nowPerf,
+              }
               dirty = true
             }
           }
@@ -201,6 +218,7 @@ export class GateDirectWsClient {
         if (dirty) {
           this.tickCount += 1
           const nowPerf = performance.now()
+          this.lastTickPerf = nowPerf
           this.recentTickTs.push(nowPerf)
           const cutoff = nowPerf - 2000
           while (this.recentTickTs.length > 0 && this.recentTickTs[0] < cutoff) {
@@ -263,7 +281,8 @@ export class GateDirectWsClient {
         ticksPerSec,
         avgGapMs,
         oneWayMs: this.oneWayMs,
-        updatedAt: formatClockMs(new Date()),
+        lastTickPerf: this.lastTickPerf,
+        updatedAt: this.connected ? formatClockMs(new Date()) : '',
       })
     })
   }

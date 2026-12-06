@@ -43,6 +43,7 @@ export const useDashboardStore = defineStore('dashboard', () => {
     ticksPerSec: 0,
     avgGapMs: null,
     oneWayMs: null,
+    lastTickPerf: 0,
     updatedAt: '',
   })
 
@@ -50,12 +51,26 @@ export const useDashboardStore = defineStore('dashboard', () => {
   let directClient: GateDirectWsClient | null = null
   let reconnectTimer: number | null = null
   let fallbackModeTimer: number | null = null
+  let directWatchdogTimer: number | null = null
   let lastSentWsMode: 'sync' | 'full' | null = null
   let hadDirectConnection = false
   let overviewInFlight: Promise<void> | null = null
   const lastPrices: Record<string, number> = {}
+  const lastTradePerf: Record<string, number> = {}
   const flashTimers: Record<string, number> = {}
-  const directPairCache: Record<string, DirectPairPatch> = {}
+  const directPairCache: Record<string, DirectPairPatch & { rxPerf: number; exchangeMs: number }> = {}
+
+  const DIRECT_MAX_ONEWAY_MS = 250
+  const DIRECT_STALE_MS = 1500
+  const CACHE_EXPIRE_MS = 2000
+
+  /** 判断浏览器直连 Gate WS 是否高速且鲜活（关 VPN 时若直连 Gate 延迟 >250ms 或断流 >1.5s，自动改由东京高速中继驱动） */
+  function isDirectStreamFast(stats: DirectStreamStats = directStream.value): boolean {
+    if (!stats.connected) return false
+    if (stats.oneWayMs !== null && stats.oneWayMs > DIRECT_MAX_ONEWAY_MS) return false
+    if (stats.lastTickPerf <= 0) return false
+    return performance.now() - stats.lastTickPerf <= DIRECT_STALE_MS
+  }
 
   function hasPermission(code: string): boolean {
     if (!authenticated.value) return false
@@ -151,13 +166,23 @@ export const useDashboardStore = defineStore('dashboard', () => {
   }
 
   function applyDirectPatches(patches: Record<string, DirectPairPatch>, stats: DirectStreamStats) {
-    directStream.value = stats
+    const fastDirect = isDirectStreamFast(stats)
+    directStream.value = fastDirect ? stats : { ...stats, updatedAt: '' }
     const patchEntries = Object.entries(patches)
+    const nowPerf = performance.now()
     for (const [pair, patch] of patchEntries) {
-      directPairCache[pair] = { ...(directPairCache[pair] || {}), ...patch }
+      const prev = directPairCache[pair]
+      directPairCache[pair] = {
+        ...(prev || {}),
+        ...patch,
+        rxPerf: patch.rxPerf || nowPerf,
+        exchangeMs: Math.max(prev?.exchangeMs || 0, patch.eventMs || 0),
+      }
     }
     const data = overview.value
     if (!data || patchEntries.length === 0) return
+    // 若当前由东京中继流驱动（例如关闭 VPN 后直连 Gate 延迟 >250ms），不让慢直连帧覆盖更鲜活的东京帧
+    if (!fastDirect && lastSentWsMode === 'full') return
 
     const byPair: Record<string, MarketPairSnapshot> = {}
     let priceChanged = false
@@ -167,37 +192,58 @@ export const useDashboardStore = defineStore('dashboard', () => {
     for (const snap of data.market.pairs) {
       const patch = patches[snap.pair]
       if (patch) {
-        if (patch.live !== undefined && patch.live > 0) {
-          if (snap.live !== patch.live) {
-            triggerFlash(snap.pair, patch.live)
-            priceChanged = true
-          }
-          snap.live = patch.live
-          if (snap.live > 0) {
-            snap.atr_pct = (snap.atr / snap.live) * 100
-            const span = Math.max(snap.ch_high_entry - snap.ch_low_entry, 1e-9)
-            snap.pos_in_entry_pct = Math.max(0, Math.min(100, ((snap.live - snap.ch_low_entry) / span) * 100))
-            snap.dist_short_pct = ((snap.ch_low_entry - snap.live) / snap.live) * 100
-            snap.dist_long_pct = ((snap.ch_high_entry - snap.live) / snap.live) * 100
-          }
-          const bar = nextCandles[snap.pair]
-          if (bar) {
-            nextCandles[snap.pair] = {
-              ...bar,
-              close: patch.live,
-              high: Math.max(bar.high, patch.live),
-              low: Math.min(bar.low, patch.live),
-            }
-            candleUpdated = true
-          }
-        }
-        if (patch.mark !== undefined && patch.mark > 0) snap.mark = patch.mark
-        if (patch.change_24h_pct !== undefined) snap.change_24h_pct = patch.change_24h_pct
         if (patch.bid !== undefined) snap.bid = patch.bid
         if (patch.bid_size !== undefined) snap.bid_size = patch.bid_size
         if (patch.ask !== undefined) snap.ask = patch.ask
         if (patch.ask_size !== undefined) snap.ask_size = patch.ask_size
         if (patch.spread_bps !== undefined) snap.spread_bps = patch.spread_bps
+        if (patch.mark !== undefined && patch.mark > 0) snap.mark = patch.mark
+        if (patch.change_24h_pct !== undefined) snap.change_24h_pct = patch.change_24h_pct
+
+        // 确定本帧最鲜活的盯市现价：优先逐笔成交价；若盘口买一/卖一已越过上一笔成交价或超过 250ms 无成交，立即按实时盘口中间价联动，杜绝滞后与脱节
+        let nextLive: number | undefined
+        if (patch.live !== undefined && patch.live > 0) {
+          nextLive = patch.live
+          lastTradePerf[snap.pair] = nowPerf
+        }
+        const curBid = patch.bid ?? snap.bid ?? 0
+        const curAsk = patch.ask ?? snap.ask ?? 0
+        if (curBid > 0 && curAsk > 0 && curBid < curAsk) {
+          const mid = patch.mid ?? Math.round(((curBid + curAsk) / 2) * 10000) / 10000
+          const candidate = nextLive ?? snap.live
+          const outOfSpread = candidate <= 0 || candidate < curBid || candidate > curAsk
+          const tradeQuiet = nextLive === undefined && nowPerf - (lastTradePerf[snap.pair] || 0) >= 250
+          if (outOfSpread || tradeQuiet) {
+            nextLive = mid
+          }
+        }
+
+        if (nextLive !== undefined && nextLive > 0) {
+          if (directPairCache[snap.pair]) {
+            directPairCache[snap.pair].live = nextLive
+          }
+          if (snap.live !== nextLive) {
+            triggerFlash(snap.pair, nextLive)
+            priceChanged = true
+          }
+          snap.live = nextLive
+          snap.atr_pct = (snap.atr / snap.live) * 100
+          const span = Math.max(snap.ch_high_entry - snap.ch_low_entry, 1e-9)
+          snap.pos_in_entry_pct = Math.max(0, Math.min(100, ((snap.live - snap.ch_low_entry) / span) * 100))
+          snap.dist_short_pct = ((snap.ch_low_entry - snap.live) / snap.live) * 100
+          snap.dist_long_pct = ((snap.ch_high_entry - snap.live) / snap.live) * 100
+
+          const bar = nextCandles[snap.pair]
+          if (bar) {
+            nextCandles[snap.pair] = {
+              ...bar,
+              close: nextLive,
+              high: Math.max(bar.high, nextLive),
+              low: Math.min(bar.low, nextLive),
+            }
+            candleUpdated = true
+          }
+        }
       }
       byPair[snap.pair] = snap
     }
@@ -211,14 +257,35 @@ export const useDashboardStore = defineStore('dashboard', () => {
   }
 
   function mergeOverviewWithDirectCache(incoming: OverviewPayload): OverviewPayload {
-    if (!directStream.value.connected) return incoming
+    if (!isDirectStreamFast()) return incoming
+    const nowPerf = performance.now()
+    const serverMs = incoming.market.updated_ms || 0
     const byPair: Record<string, MarketPairSnapshot> = {}
     let patchedAnyPrice = false
     for (const snap of incoming.market.pairs) {
       const cached = directPairCache[snap.pair]
-      if (cached) {
-        if (cached.live !== undefined && cached.live > 0) {
-          snap.live = cached.live
+      const cacheFresh =
+        cached &&
+        nowPerf - cached.rxPerf <= CACHE_EXPIRE_MS &&
+        !(serverMs > 0 && cached.exchangeMs > 0 && serverMs > cached.exchangeMs + 400)
+      if (cacheFresh) {
+        if (cached.bid !== undefined) snap.bid = cached.bid
+        if (cached.bid_size !== undefined) snap.bid_size = cached.bid_size
+        if (cached.ask !== undefined) snap.ask = cached.ask
+        if (cached.ask_size !== undefined) snap.ask_size = cached.ask_size
+        if (cached.spread_bps !== undefined) snap.spread_bps = cached.spread_bps
+        if (cached.mark !== undefined && cached.mark > 0) snap.mark = cached.mark
+        if (cached.change_24h_pct !== undefined) snap.change_24h_pct = cached.change_24h_pct
+
+        let syncedLive = cached.live
+        if (cached.bid && cached.ask && cached.bid < cached.ask) {
+          const mid = cached.mid ?? Math.round(((cached.bid + cached.ask) / 2) * 10000) / 10000
+          if (!syncedLive || syncedLive < cached.bid || syncedLive > cached.ask) {
+            syncedLive = mid
+          }
+        }
+        if (syncedLive !== undefined && syncedLive > 0) {
+          snap.live = syncedLive
           patchedAnyPrice = true
           const span = Math.max(snap.ch_high_entry - snap.ch_low_entry, 1e-9)
           snap.atr_pct = (snap.atr / snap.live) * 100
@@ -226,13 +293,6 @@ export const useDashboardStore = defineStore('dashboard', () => {
           snap.dist_short_pct = ((snap.ch_low_entry - snap.live) / snap.live) * 100
           snap.dist_long_pct = ((snap.ch_high_entry - snap.live) / snap.live) * 100
         }
-        if (cached.mark !== undefined && cached.mark > 0) snap.mark = cached.mark
-        if (cached.change_24h_pct !== undefined) snap.change_24h_pct = cached.change_24h_pct
-        if (cached.bid !== undefined) snap.bid = cached.bid
-        if (cached.bid_size !== undefined) snap.bid_size = cached.bid_size
-        if (cached.ask !== undefined) snap.ask = cached.ask
-        if (cached.ask_size !== undefined) snap.ask_size = cached.ask_size
-        if (cached.spread_bps !== undefined) snap.spread_bps = cached.spread_bps
       }
       byPair[snap.pair] = snap
     }
@@ -337,11 +397,11 @@ export const useDashboardStore = defineStore('dashboard', () => {
     // 1. 启动浏览器直连 Gate 永续 WebSocket（60fps requestAnimationFrame 零中转极速行情）
     directClient = new GateDirectWsClient((patches, stats) => {
       applyDirectPatches(patches, stats)
-      syncBackendWsMode(stats.connected)
+      syncBackendWsMode(isDirectStreamFast(stats))
     })
     directClient.start()
 
-    // 2. 启动后台 /ws/live：默认 sync 模式（仅每 3 秒同步持仓/进程心跳，不发冗余 30fps 流量抢占代理带宽）；直连断开或 2s 未连通时自动切 full 兜底
+    // 2. 启动后台 /ws/live：若浏览器直连 Gate 高速稳定走 sync；若关闭 VPN 导致直连慢/断流（>250ms 或 1.2s 无帧），0ms 切东京 30fps 中继流
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
     const url = `${proto}//${window.location.host}/ws/live?mode=sync`
     let opened = false
@@ -351,26 +411,37 @@ export const useDashboardStore = defineStore('dashboard', () => {
     ws.onopen = () => {
       opened = true
       wsConnected.value = true
-      if (directStream.value.connected) {
+      if (isDirectStreamFast()) {
         syncBackendWsMode(true)
       } else {
         fallbackModeTimer = window.setTimeout(() => {
           fallbackModeTimer = null
-          if (!directStream.value.connected) {
+          if (!isDirectStreamFast()) {
             syncBackendWsMode(false)
           }
-        }, 2000)
+        }, 1200)
       }
+      if (directWatchdogTimer !== null) window.clearInterval(directWatchdogTimer)
+      directWatchdogTimer = window.setInterval(() => {
+        const fast = isDirectStreamFast()
+        if (!fast && directStream.value.updatedAt) {
+          directStream.value = { ...directStream.value, updatedAt: '' }
+        }
+        syncBackendWsMode(fast)
+      }, 1000)
     }
     ws.onmessage = (ev) => {
       try {
         const msg = JSON.parse(ev.data)
+        const fastDirect = isDirectStreamFast()
         if (msg.type === 'overview' && msg.data) {
           overview.value = mergeOverviewWithDirectCache(msg.data)
           if (msg.latest_candles) {
             const mergedCandles: Record<string, LiveCandle> = {}
             for (const [pair, bar] of Object.entries<LiveCandle>(msg.latest_candles)) {
-              const cachedLive = directStream.value.connected ? directPairCache[pair]?.live : undefined
+              const cached = fastDirect ? directPairCache[pair] : undefined
+              const cachedLive =
+                cached && performance.now() - cached.rxPerf <= CACHE_EXPIRE_MS ? cached.live : undefined
               mergedCandles[pair] =
                 cachedLive && cachedLive > 0
                   ? { ...bar, close: cachedLive, high: Math.max(bar.high, cachedLive), low: Math.min(bar.low, cachedLive) }
@@ -378,14 +449,16 @@ export const useDashboardStore = defineStore('dashboard', () => {
             }
             latestCandles.value = mergedCandles
           }
-          if (!directStream.value.connected) {
+          if (!fastDirect) {
             recordPriceTicks(overview.value.market.pairs)
           }
         } else if (msg.type === 'tick' && msg.data && overview.value) {
           if (msg.data.latest_candles) {
             const mergedCandles: Record<string, LiveCandle> = {}
             for (const [pair, bar] of Object.entries<LiveCandle>(msg.data.latest_candles)) {
-              const cachedLive = directStream.value.connected ? directPairCache[pair]?.live : undefined
+              const cached = fastDirect ? directPairCache[pair] : undefined
+              const cachedLive =
+                cached && performance.now() - cached.rxPerf <= CACHE_EXPIRE_MS ? cached.live : undefined
               if (cachedLive && cachedLive > 0) {
                 mergedCandles[pair] = {
                   ...bar,
@@ -399,7 +472,7 @@ export const useDashboardStore = defineStore('dashboard', () => {
             }
             latestCandles.value = mergedCandles
           }
-          if (!directStream.value.connected) {
+          if (!fastDirect) {
             overview.value = {
               ...overview.value,
               portfolio: msg.data.portfolio,
@@ -445,6 +518,10 @@ export const useDashboardStore = defineStore('dashboard', () => {
       window.clearTimeout(fallbackModeTimer)
       fallbackModeTimer = null
     }
+    if (directWatchdogTimer !== null) {
+      window.clearInterval(directWatchdogTimer)
+      directWatchdogTimer = null
+    }
     lastSentWsMode = null
     hadDirectConnection = false
     if (directClient) {
@@ -457,6 +534,7 @@ export const useDashboardStore = defineStore('dashboard', () => {
       ticksPerSec: 0,
       avgGapMs: null,
       oneWayMs: null,
+      lastTickPerf: 0,
       updatedAt: '',
     }
     if (ws) {

@@ -638,9 +638,10 @@ async def ws_live(websocket: WebSocket):
         return
     await websocket.accept()
 
-    # mode="sync": 浏览器已直连 Gate 60fps，仅每 3 秒下发轻量状态同步（节省 99.5% 带宽，不阻塞其它接口）
-    # mode="full": 浏览器直连断开时的兜底流（10fps / 100ms）
+    # mode="sync": 浏览器已高速直连 Gate 60fps，仅每 3 秒下发轻量状态同步
+    # mode="full": 浏览器未开 VPN / 直连 Gate 较慢或断流时的东京极速中继流（30fps / 33ms）
     mode_state = {"mode": "sync" if websocket.query_params.get("mode") == "sync" else "full"}
+    mode_event = asyncio.Event()
 
     async def _recv_control() -> None:
         try:
@@ -651,7 +652,9 @@ async def ws_live(websocket: WebSocket):
                 except Exception:
                     continue
                 if isinstance(cmd, dict) and cmd.get("type") == "mode" and cmd.get("mode") in ("sync", "full"):
-                    mode_state["mode"] = cmd["mode"]
+                    if mode_state["mode"] != cmd["mode"]:
+                        mode_state["mode"] = cmd["mode"]
+                        mode_event.set()
         except Exception:
             return
 
@@ -659,7 +662,7 @@ async def ws_live(websocket: WebSocket):
     last_seq = -1
     last_full_sync = 0.0
     last_tick_push = 0.0
-    min_tick_interval = 0.10  # 兜底流 10fps（100ms），避免带宽拥塞
+    min_tick_interval = 0.033  # 东京极速中继流 ~30fps（33ms），无 VPN 访问 ilxb.cn 同样丝滑实时
     try:
         # 建连瞬间立即下发完整快照（缓存已热时 <1ms）
         payload = (
@@ -678,7 +681,13 @@ async def ws_live(websocket: WebSocket):
 
         while True:
             if mode_state["mode"] == "sync":
-                await asyncio.sleep(0.5)
+                mode_event.clear()
+                try:
+                    await asyncio.wait_for(mode_event.wait(), timeout=0.5)
+                except asyncio.TimeoutError:
+                    pass
+                if mode_state["mode"] != "sync":
+                    continue
                 now = asyncio.get_running_loop().time()
                 if now - last_full_sync >= 3.0:
                     payload = await asyncio.to_thread(_build_fast_overview_payload)

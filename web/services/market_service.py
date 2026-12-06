@@ -55,6 +55,8 @@ class MarketCacheService:
         self._mark_prices: dict[str, float] = {}
         self._change_24h: dict[str, float] = {}
         self._book_bbo: dict[str, dict[str, float]] = {}
+        self._last_trade_ts: dict[str, float] = {}
+        self._last_event_ms: dict[str, int] = {}
         self._updated_at: str | None = None
         self._updated_ms: int = 0
         self._updated_ts: float = 0.0
@@ -86,7 +88,12 @@ class MarketCacheService:
             self._engines[key] = _TurtleSignalEngine(entry_p, exit_p)
         return self._engines[key]
 
-    def _apply_live_price(self, pair: str, live_px: float, mark_px: float | None = None, change_pct: float | None = None, event_ms: int | None = None) -> bool:
+    def _apply_live_price(self, pair: str, live_px: float, mark_px: float | None = None, change_pct: float | None = None, event_ms: int | None = None, from_trade: bool = False) -> bool:
+        if event_ms:
+            prev_ev = self._last_event_ms.get(pair, 0)
+            if event_ms < prev_ev:
+                return False
+            self._last_event_ms[pair] = event_ms
         prev_live = self._live_prices.get(pair)
         prev_mark = self._mark_prices.get(pair)
         self._live_prices[pair] = live_px
@@ -96,6 +103,8 @@ class MarketCacheService:
             self._change_24h[pair] = change_pct
 
         now_ts = time.time()
+        if from_trade:
+            self._last_trade_ts[pair] = now_ts
         now_ms = int(now_ts * 1000)
         self._updated_ts = now_ts
         self._updated_ms = now_ms
@@ -134,7 +143,12 @@ class MarketCacheService:
         self._tick_count += 1
         return changed
 
-    def _apply_book_ticker(self, pair: str, bid: float, bid_size: float, ask: float, ask_size: float) -> bool:
+    def _apply_book_ticker(self, pair: str, bid: float, bid_size: float, ask: float, ask_size: float, event_ms: int | None = None) -> bool:
+        if event_ms:
+            prev_ev = self._last_event_ms.get(pair, 0)
+            if event_ms < prev_ev:
+                return False
+            self._last_event_ms[pair] = event_ms
         prev = self._book_bbo.get(pair)
         mid = (bid + ask) / 2.0 if (bid > 0 and ask > 0) else 0.0
         spread_bps = ((ask - bid) / mid * 10000.0) if mid > 0 else 0.0
@@ -151,14 +165,41 @@ class MarketCacheService:
         self._updated_ms = int(now_ts * 1000)
         self._updated_at = datetime.datetime.fromtimestamp(now_ts, TZ_CN).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
         snap = self._snapshots.get(pair)
+        live_synced = False
         if snap is not None:
             snap["bid"] = bid
             snap["bid_size"] = bid_size
             snap["ask"] = ask
             snap["ask_size"] = ask_size
             snap["spread_bps"] = bbo["spread_bps"]
+            # 若盘口区间已偏离上一笔成交价，或超过 250ms 无成交帧，立即按实时盘口中间价联动更新现价，绝不滞后
+            cur_live = self._live_prices.get(pair, snap.get("live", 0.0))
+            if mid > 0 and (
+                cur_live <= 0
+                or cur_live < bid
+                or cur_live > ask
+                or (now_ts - self._last_trade_ts.get(pair, 0.0) >= 0.25)
+            ):
+                synced_px = round(mid, 4)
+                if synced_px != cur_live:
+                    self._live_prices[pair] = synced_px
+                    snap["live"] = synced_px
+                    snap["atr_pct"] = snap["atr"] / synced_px * 100.0
+                    span = max(snap["ch_high_entry"] - snap["ch_low_entry"], 1e-9)
+                    snap["pos_in_entry_pct"] = max(0.0, min(100.0, (synced_px - snap["ch_low_entry"]) / span * 100.0))
+                    snap["dist_short_pct"] = (snap["ch_low_entry"] - synced_px) / synced_px * 100.0
+                    snap["dist_long_pct"] = (snap["ch_high_entry"] - synced_px) / synced_px * 100.0
+                    chart = self._charts.get(pair)
+                    if chart is not None and chart["candles"]:
+                        last_bar = chart["candles"][-1]
+                        last_bar["close"] = synced_px
+                        if synced_px > last_bar["high"]:
+                            last_bar["high"] = synced_px
+                        if synced_px < last_bar["low"]:
+                            last_bar["low"] = synced_px
+                    live_synced = True
         self._tick_count += 1
-        return prev is None or prev["bid"] != bid or prev["ask"] != ask or prev["bid_size"] != bid_size or prev["ask_size"] != ask_size
+        return live_synced or prev is None or prev["bid"] != bid or prev["ask"] != ask or prev["bid_size"] != bid_size or prev["ask_size"] != ask_size
 
     async def _notify_tick(self) -> None:
         self._tick_seq += 1
@@ -242,12 +283,14 @@ class MarketCacheService:
                                     b_s = item.get("b")
                                     a_s = item.get("a")
                                     if pair and b_s and a_s:
+                                        ev_ms = int(item.get("t") or msg.get("time_ms") or 0) or None
                                         if self._apply_book_ticker(
                                             pair,
                                             float(b_s),
                                             float(item.get("B") or 0),
                                             float(a_s),
                                             float(item.get("A") or 0),
+                                            event_ms=ev_ms,
                                         ):
                                             any_changed = True
                             elif channel == "futures.trades":
@@ -257,7 +300,7 @@ class MarketCacheService:
                                     if pair and price_str:
                                         px = float(price_str)
                                         ts_ms = int(item.get("create_time_ms") or 0) or None
-                                        if self._apply_live_price(pair, px, event_ms=ts_ms):
+                                        if self._apply_live_price(pair, px, event_ms=ts_ms, from_trade=True):
                                             any_changed = True
                             elif channel == "futures.tickers":
                                 # tickers 约 1 秒推一次且 last 滞后，绝不用它覆盖实时 trades 最新价，仅更新标记价与涨跌幅
