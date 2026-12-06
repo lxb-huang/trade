@@ -9,11 +9,15 @@
     <!-- 左侧导航栏 -->
     <aside class="w-60 shrink-0 border-r border-slate-800/80 bg-[#0c1220] flex flex-col">
       <div class="px-5 py-5 border-b border-slate-800/80 flex items-center gap-3">
-        <div class="w-9 h-9 rounded-lg bg-emerald-500/15 border border-emerald-500/40 flex items-center justify-center shrink-0">
-          <TurtleLogo variant="emerald" svg-class="w-7 h-7" />
+        <div
+          class="w-9 h-9 rounded-lg bg-slate-800/60 border border-emerald-400/25 flex flex-col items-center justify-center shrink-0"
+          style="box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08)"
+        >
+          <span class="text-sm font-light leading-none text-emerald-200" style="text-shadow: 0 0 10px rgba(52, 211, 153, 0.45)">P</span>
+          <span class="text-[5.5px] font-light tracking-[0.12em] pl-[0.12em] leading-none text-slate-400 mt-0.5">PELAGO</span>
         </div>
-        <div>
-          <div class="font-semibold text-sm text-slate-100">海龟量化控制台</div>
+        <div class="min-w-0">
+          <div class="font-semibold text-sm text-slate-100 truncate">海龟量化控制台</div>
           <div class="text-[11px] text-emerald-400/90 num-mono">Gate 4h · DRY-RUN</div>
         </div>
       </div>
@@ -180,7 +184,6 @@ import { DataAnalysis, Document, Monitor, Setting, TrendCharts, UserFilled } fro
 import { ElMessage } from 'element-plus'
 import { api, formatNumber, formatSigned } from './api/client'
 import { useDashboardStore } from './stores/dashboard'
-import TurtleLogo from './components/TurtleLogo.vue'
 import LoginView from './views/LoginView.vue'
 import OverviewView from './views/OverviewView.vue'
 import ChartsView from './views/ChartsView.vue'

@@ -1,50 +1,28 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
   <defs>
-    <linearGradient id="bg" x1="4" y1="4" x2="60" y2="60" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#131e44" />
-      <stop offset="100%" stop-color="#070b1a" />
+    <radialGradient id="bg" cx="42%" cy="34%" r="72%">
+      <stop offset="0%" stop-color="#141e44" />
+      <stop offset="68%" stop-color="#090d20" />
+      <stop offset="100%" stop-color="#04050c" />
+    </radialGradient>
+    <linearGradient id="rim" x1="4" y1="4" x2="60" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#58f0ff" stop-opacity="0.85" />
+      <stop offset="100%" stop-color="#9c70ff" stop-opacity="0.7" />
     </linearGradient>
-    <linearGradient id="shell" x1="14" y1="24" x2="43" y2="38" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#22306b" />
-      <stop offset="55%" stop-color="#4f46e5" />
-      <stop offset="100%" stop-color="#38bdf8" />
-    </linearGradient>
-    <linearGradient id="body" x1="26" y1="54" x2="57" y2="18" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#a78bfa" />
-      <stop offset="55%" stop-color="#60f0ff" />
-      <stop offset="100%" stop-color="#ecfeff" />
-    </linearGradient>
-    <linearGradient id="wave" x1="5" y1="38" x2="59" y2="14" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#60f0ff" stop-opacity="0.35" />
-      <stop offset="55%" stop-color="#60f0ff" stop-opacity="0.95" />
-      <stop offset="100%" stop-color="#c4b5fd" stop-opacity="0.6" />
+    <linearGradient id="letter" x1="20" y1="14" x2="46" y2="50" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f2faff" />
+      <stop offset="55%" stop-color="#a8f4ff" />
+      <stop offset="100%" stop-color="#c4b5fd" />
     </linearGradient>
   </defs>
-
-  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#bg)" stroke="#60f0ff" stroke-opacity="0.55" stroke-width="2" />
-
-  <path
-    d="M6 36C12 35.6 16.5 43.2 25.2 42.8C34.5 42.3 39.4 14 47.4 13.8C52.4 13.6 54.4 20.6 59 21.6"
-    stroke="url(#wave)"
-    stroke-width="1.8"
-    stroke-linecap="round"
-  />
-  <path d="M17.5 36.4L9.2 40.8C7.8 41.6 8.3 43.4 9.9 43L18.4 39.2Z" fill="url(#body)" fill-opacity="0.95" />
-  <path d="M20.2 37.8C19.8 40.5 21.3 42.7 23.4 42.6C25.1 42.5 25.8 40.4 25.4 37.9Z" fill="url(#body)" fill-opacity="0.75" />
-  <path d="M42.8 30.8C44.5 34.4 43.9 40.8 41.6 45.2C40.9 46.5 39.7 46 39.8 44.5C40.1 40.5 40.2 35.8 39.2 32.8Z" fill="url(#body)" fill-opacity="0.82" />
-  <path
-    d="M36.5 30.2C40.5 27.6 44.2 24.1 47.6 21.5C50.4 19.3 53.7 19.1 55.6 20.7C57.1 22 57.1 23.9 55.7 25.2C53.6 27.2 49.4 28.1 45.5 30.1C43.1 31.3 40.8 33.4 38.2 35.1C33.4 38.2 27.2 39.8 22.1 38.6C27.5 36.8 32.8 33.6 36.5 30.2Z"
-    fill="url(#body)"
-  />
-  <path
-    d="M37.4 33.8C38.6 39.2 36.7 46.8 32.1 53.2C30.9 54.8 29.1 54.4 29.3 52.5C29.9 46.8 31.2 40.6 33.4 35.4Z"
-    fill="url(#body)"
-  />
-  <path
-    d="M15.5 36.2C16.4 29.8 23.6 23.4 31.8 22.8C36.6 22.4 40.3 24.4 41.6 27.6C38.2 31.5 31.4 35.6 23.8 37.5C20.2 38.4 17.2 38 15.5 36.2Z"
-    fill="url(#shell)"
-    stroke="#60f0ff"
-    stroke-width="1.4"
-  />
-  <circle cx="52.4" cy="21.6" r="1.4" fill="#060a18" />
+  <rect x="2" y="2" width="60" height="60" rx="16" fill="url(#bg)" stroke="url(#rim)" stroke-width="2.2" />
+  <text
+    x="32"
+    y="44"
+    text-anchor="middle"
+    fill="url(#letter)"
+    font-family="Inter, SF Pro Display, Segoe UI, system-ui, sans-serif"
+    font-size="36"
+    font-weight="300"
+  >P</text>
 </svg>

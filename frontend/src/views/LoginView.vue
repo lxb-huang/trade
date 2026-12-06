@@ -12,7 +12,8 @@
       <div class="flex items-center justify-between mb-6">
         <div class="flex items-center gap-3.5">
           <div class="lumen-emblem">
-            <TurtleLogo variant="lumen" svg-class="w-9 h-9" />
+            <span class="lumen-emblem-monogram">P</span>
+            <span class="lumen-emblem-sub">PELAGO</span>
           </div>
           <div>
             <div class="lumen-kicker">
@@ -83,7 +84,6 @@
 import { ref } from 'vue'
 import { Lock, User } from '@element-plus/icons-vue'
 import LumenNetworkBg from '../components/LumenNetworkBg.vue'
-import TurtleLogo from '../components/TurtleLogo.vue'
 import { useDashboardStore } from '../stores/dashboard'
 
 const store = useDashboardStore()
@@ -142,17 +142,40 @@ async function handleSubmit() {
 }
 
 .lumen-emblem {
-  width: 48px;
-  height: 48px;
-  padding: 4px;
-  border-radius: 14px;
+  width: 46px;
+  height: 46px;
+  border-radius: 13px;
   display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
-  background: linear-gradient(135deg, rgba(96, 240, 255, 0.16), rgba(156, 112, 255, 0.22));
-  border: 1px solid rgba(96, 240, 255, 0.4);
-  box-shadow: 0 0 24px -4px rgba(96, 240, 255, 0.55);
+  gap: 1px;
+  background: linear-gradient(145deg, rgba(255, 255, 255, 0.08), rgba(96, 240, 255, 0.05) 65%, rgba(156, 112, 255, 0.08));
+  border: 1px solid rgba(180, 224, 255, 0.2);
+  box-shadow:
+    0 8px 20px -12px rgba(0, 0, 0, 0.65),
+    0 0 18px -8px rgba(96, 240, 255, 0.35),
+    inset 0 1px 0 rgba(255, 255, 255, 0.16);
   flex-shrink: 0;
+}
+
+.lumen-emblem-monogram {
+  font-size: 18px;
+  font-weight: 200;
+  line-height: 1;
+  color: rgba(236, 247, 255, 0.94);
+  text-shadow:
+    0 0 14px rgba(96, 240, 255, 0.55),
+    0 0 26px rgba(156, 112, 255, 0.3);
+}
+
+.lumen-emblem-sub {
+  font-size: 6.5px;
+  font-weight: 300;
+  line-height: 1;
+  letter-spacing: 0.16em;
+  padding-left: 0.16em;
+  color: rgba(186, 224, 255, 0.62);
 }
 
 .lumen-kicker {
