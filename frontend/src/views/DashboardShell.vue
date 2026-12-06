@@ -261,9 +261,11 @@ async function submitSelfPwd() {
   }
 }
 
-onMounted(async () => {
-  if (store.authenticated && store.hasPermission('overview:view') && !store.overview) {
-    await store.fetchOverview()
+onMounted(() => {
+  if (store.authenticated && store.hasPermission('overview:view')) {
+    if (!store.overview) {
+      store.fetchOverview().catch(() => {})
+    }
     store.connectWs()
   }
 })

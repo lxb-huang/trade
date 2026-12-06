@@ -216,14 +216,17 @@ class WebDashboardTest(unittest.TestCase):
         self.assertEqual(svc.get_latest_candles()["BTC/USDT:USDT"]["low"], 48500.0)
         self.assertEqual(svc.get_latest_candles()["BTC/USDT:USDT"]["close"], 48500.0)
 
-        # 验证登录态下 /ws/live 握手可立即推送 overview 快照
+        # 验证登录态下 /ws/live?mode=sync 握手可立即推送 overview 快照并支持动态切换 mode
         self.client.post("/api/auth/login", json={"username": "admin", "password": "StrongPass123!"})
         with patch.object(web_app, "market_service", svc):
-            with self.client.websocket_connect("/ws/live") as ws:
+            with self.client.websocket_connect("/ws/live?mode=sync") as ws:
                 msg = ws.receive_json()
                 self.assertEqual(msg["type"], "overview")
+                self.assertIn("latest_candles", msg)
                 self.assertIn("stream", msg["data"]["market"])
                 self.assertTrue(msg["data"]["market"]["stream"]["gate_ws_connected"])
+                ws.send_json({"type": "mode", "mode": "full"})
+                ws.send_json({"type": "mode", "mode": "sync"})
 
         # 确认内存快速重算与完整快照结构一致
         fast = get_fast_portfolio_snapshot(snaps["by_pair"])

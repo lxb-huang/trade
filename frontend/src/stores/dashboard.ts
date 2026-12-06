@@ -49,6 +49,10 @@ export const useDashboardStore = defineStore('dashboard', () => {
   let ws: WebSocket | null = null
   let directClient: GateDirectWsClient | null = null
   let reconnectTimer: number | null = null
+  let fallbackModeTimer: number | null = null
+  let lastSentWsMode: 'sync' | 'full' | null = null
+  let hadDirectConnection = false
+  let overviewInFlight: Promise<void> | null = null
   const lastPrices: Record<string, number> = {}
   const flashTimers: Record<string, number> = {}
   const directPairCache: Record<string, DirectPairPatch> = {}
@@ -253,7 +257,7 @@ export const useDashboardStore = defineStore('dashboard', () => {
     const res = await api.login(user, pass)
     applySessionState(res)
     if (hasPermission('overview:view')) {
-      await fetchOverview()
+      fetchOverview().catch(() => {})
       connectWs()
     }
   }
@@ -272,51 +276,108 @@ export const useDashboardStore = defineStore('dashboard', () => {
       overview.value = null
       return
     }
+    if (overviewInFlight) return overviewInFlight
     loadingOverview.value = true
-    try {
-      const data = await api.overview()
-      overview.value = mergeOverviewWithDirectCache(data)
-      recordPriceTicks(overview.value.market.pairs)
-    } catch (err) {
-      const status = (err as ApiError).status
-      if (status === 401) {
-        clearSessionState()
-        disconnectWs()
-      } else if (status === 403) {
-        overview.value = null
-        disconnectWs()
-        return
+    overviewInFlight = (async () => {
+      try {
+        const data = await api.overview()
+        overview.value = mergeOverviewWithDirectCache(data)
+        recordPriceTicks(overview.value.market.pairs)
+      } catch (err) {
+        const status = (err as ApiError).status
+        if (status === 401) {
+          clearSessionState()
+          disconnectWs()
+        } else if (status === 403) {
+          overview.value = null
+          disconnectWs()
+          return
+        }
+        throw err
+      } finally {
+        loadingOverview.value = false
+        overviewInFlight = null
       }
-      throw err
-    } finally {
-      loadingOverview.value = false
+    })()
+    return overviewInFlight
+  }
+
+  function syncBackendWsMode(directUp: boolean) {
+    if (directUp) {
+      hadDirectConnection = true
+      if (fallbackModeTimer !== null) {
+        window.clearTimeout(fallbackModeTimer)
+        fallbackModeTimer = null
+      }
+    }
+    if (!ws || ws.readyState !== WebSocket.OPEN) return
+    // 首连 2 秒内等待直连 Gate WS 握手完成，避免无谓切到 full 浪费流量；若直连曾联通后断开，则立即切 full 兜底
+    if (!directUp && !hadDirectConnection && fallbackModeTimer !== null) return
+    const nextMode = directUp ? 'sync' : 'full'
+    if (lastSentWsMode === nextMode) return
+    lastSentWsMode = nextMode
+    try {
+      ws.send(JSON.stringify({ type: 'mode', mode: nextMode }))
+    } catch {
+      // ignore send race
     }
   }
 
-  function connectWs() {
-    disconnectWs()
+  function connectWs(force = false) {
     if (!authenticated.value || !hasPermission('overview:view')) return
+    if (
+      !force &&
+      ws &&
+      (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN)
+    ) {
+      return
+    }
+    disconnectWs()
 
     // 1. 启动浏览器直连 Gate 永续 WebSocket（60fps requestAnimationFrame 零中转极速行情）
     directClient = new GateDirectWsClient((patches, stats) => {
       applyDirectPatches(patches, stats)
+      syncBackendWsMode(stats.connected)
     })
     directClient.start()
 
-    // 2. 启动本地后台 /ws/live（负责数据库持仓、进程心跳、330/60 通道校准及直连断线时的 30fps 兜底）
+    // 2. 启动后台 /ws/live：默认 sync 模式（仅每 3 秒同步持仓/进程心跳，不发冗余 30fps 流量抢占代理带宽）；直连断开或 2s 未连通时自动切 full 兜底
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-    const url = `${proto}//${window.location.host}/ws/live`
+    const url = `${proto}//${window.location.host}/ws/live?mode=sync`
     let opened = false
+    lastSentWsMode = 'sync'
+    hadDirectConnection = false
     ws = new WebSocket(url)
     ws.onopen = () => {
       opened = true
       wsConnected.value = true
+      if (directStream.value.connected) {
+        syncBackendWsMode(true)
+      } else {
+        fallbackModeTimer = window.setTimeout(() => {
+          fallbackModeTimer = null
+          if (!directStream.value.connected) {
+            syncBackendWsMode(false)
+          }
+        }, 2000)
+      }
     }
     ws.onmessage = (ev) => {
       try {
         const msg = JSON.parse(ev.data)
         if (msg.type === 'overview' && msg.data) {
           overview.value = mergeOverviewWithDirectCache(msg.data)
+          if (msg.latest_candles) {
+            const mergedCandles: Record<string, LiveCandle> = {}
+            for (const [pair, bar] of Object.entries<LiveCandle>(msg.latest_candles)) {
+              const cachedLive = directStream.value.connected ? directPairCache[pair]?.live : undefined
+              mergedCandles[pair] =
+                cachedLive && cachedLive > 0
+                  ? { ...bar, close: cachedLive, high: Math.max(bar.high, cachedLive), low: Math.min(bar.low, cachedLive) }
+                  : bar
+            }
+            latestCandles.value = mergedCandles
+          }
           if (!directStream.value.connected) {
             recordPriceTicks(overview.value.market.pairs)
           }
@@ -367,7 +428,7 @@ export const useDashboardStore = defineStore('dashboard', () => {
         await checkSession()
       }
       if (authenticated.value && hasPermission('overview:view')) {
-        reconnectTimer = window.setTimeout(() => connectWs(), 2500)
+        reconnectTimer = window.setTimeout(() => connectWs(true), 2500)
       }
     }
     ws.onerror = () => {
@@ -380,6 +441,12 @@ export const useDashboardStore = defineStore('dashboard', () => {
       window.clearTimeout(reconnectTimer)
       reconnectTimer = null
     }
+    if (fallbackModeTimer !== null) {
+      window.clearTimeout(fallbackModeTimer)
+      fallbackModeTimer = null
+    }
+    lastSentWsMode = null
+    hadDirectConnection = false
     if (directClient) {
       directClient.stop()
       directClient = null

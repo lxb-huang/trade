@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import pathlib
 from contextlib import asynccontextmanager
@@ -381,6 +382,9 @@ async def _build_overview_payload() -> dict:
 
 @app.get("/api/overview")
 async def api_overview(_: dict = Depends(require_permission("overview:view"))):
+    # 缓存已就绪时直接走纯内存快照（<1ms），避免每次刷新阻塞等待数据库与 K8s API 查询
+    if market_service.get_snapshots()["pairs"]:
+        return await asyncio.to_thread(_build_fast_overview_payload)
     return await _build_overview_payload()
 
 
@@ -402,7 +406,7 @@ async def api_chart(symbol: str, _: dict = Depends(require_permission("charts:vi
     if chart is None:
         raise HTTPException(status_code=503, detail="行情数据暂未就绪，请稍后重试")
     market = market_service.get_snapshots()
-    portfolio = await asyncio.to_thread(get_portfolio_snapshot, market["by_pair"])
+    portfolio = await asyncio.to_thread(get_fast_portfolio_snapshot, market["by_pair"])
     active_pos = next((p for p in portfolio["open_positions"] if p["pair"] == pair), None)
     return {
         **chart,
@@ -414,7 +418,7 @@ async def api_chart(symbol: str, _: dict = Depends(require_permission("charts:vi
 @app.get("/api/backtests")
 async def api_backtests(_: dict = Depends(require_permission("backtest:view"))):
     reports = await asyncio.to_thread(get_backtest_reports)
-    snapshot = await asyncio.to_thread(get_portfolio_snapshot, {})
+    snapshot = await asyncio.to_thread(get_fast_portfolio_snapshot, {})
     return {
         **reports,
         "closed_trades": snapshot.get("closed_trades", []),
@@ -588,25 +592,72 @@ async def ws_live(websocket: WebSocket):
         await websocket.close(code=4403)
         return
     await websocket.accept()
+
+    # mode="sync": 浏览器已直连 Gate 60fps，仅每 3 秒下发轻量状态同步（节省 99.5% 带宽，不阻塞其它接口）
+    # mode="full": 浏览器直连断开时的兜底流（10fps / 100ms）
+    mode_state = {"mode": "sync" if websocket.query_params.get("mode") == "sync" else "full"}
+
+    async def _recv_control() -> None:
+        try:
+            while True:
+                raw = await websocket.receive_text()
+                try:
+                    cmd = json.loads(raw)
+                except Exception:
+                    continue
+                if isinstance(cmd, dict) and cmd.get("type") == "mode" and cmd.get("mode") in ("sync", "full"):
+                    mode_state["mode"] = cmd["mode"]
+        except Exception:
+            return
+
+    recv_task = asyncio.create_task(_recv_control())
     last_seq = -1
     last_full_sync = 0.0
     last_tick_push = 0.0
-    min_tick_interval = 0.033  # 后端兜底流 30fps（33ms），杜绝忙等空转
+    min_tick_interval = 0.10  # 兜底流 10fps（100ms），避免带宽拥塞
     try:
-        # 建连瞬间立即下发完整快照
-        payload = await _build_overview_payload()
-        await websocket.send_json({"type": "overview", "data": payload})
+        # 建连瞬间立即下发完整快照（缓存已热时 <1ms）
+        payload = (
+            await asyncio.to_thread(_build_fast_overview_payload)
+            if market_service.get_snapshots()["pairs"]
+            else await _build_overview_payload()
+        )
+        await websocket.send_json({
+            "type": "overview",
+            "data": payload,
+            "latest_candles": market_service.get_latest_candles(),
+        })
         last_full_sync = asyncio.get_running_loop().time()
         last_tick_push = last_full_sync
+        last_seq = market_service._tick_seq
 
         while True:
+            if mode_state["mode"] == "sync":
+                await asyncio.sleep(0.5)
+                now = asyncio.get_running_loop().time()
+                if now - last_full_sync >= 3.0:
+                    payload = await asyncio.to_thread(_build_fast_overview_payload)
+                    await websocket.send_json({
+                        "type": "overview",
+                        "data": payload,
+                        "latest_candles": market_service.get_latest_candles(),
+                    })
+                    last_full_sync = now
+                    last_tick_push = now
+                    last_seq = market_service._tick_seq
+                continue
+
             new_seq = await market_service.wait_for_tick(last_seq, timeout=0.5)
             now = asyncio.get_running_loop().time()
 
             # 每 3 秒同步一次后台已缓存的持仓/进程心跳（纯内存 <0.1ms，绝不阻塞价格流）
             if now - last_full_sync >= 3.0:
-                payload = _build_fast_overview_payload()
-                await websocket.send_json({"type": "overview", "data": payload})
+                payload = await asyncio.to_thread(_build_fast_overview_payload)
+                await websocket.send_json({
+                    "type": "overview",
+                    "data": payload,
+                    "latest_candles": market_service.get_latest_candles(),
+                })
                 last_full_sync = now
                 last_tick_push = now
                 last_seq = new_seq
@@ -640,6 +691,8 @@ async def ws_live(websocket: WebSocket):
         return
     except Exception:
         return
+    finally:
+        recv_task.cancel()
 
 
 # ---------------------- 前端 Vue SPA 静态托管 ----------------------

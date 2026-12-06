@@ -24,7 +24,11 @@ const store = useDashboardStore()
 
 onMounted(async () => {
   await store.checkSession()
-  if (!store.authenticated) {
+  if (store.authenticated && store.hasPermission('overview:view')) {
+    // 与 DashboardShell / Element Plus 懒加载完全并行拉取总览数据与建立 WS，彻底消除串行等待
+    store.fetchOverview().catch(() => {})
+    store.connectWs()
+  } else if (!store.authenticated) {
     // 登录页渲染完成后，静默预热控制台与 Element Plus，输入密码点击登录即可秒进
     window.setTimeout(() => {
       ensureElementPlus().catch(() => {})
