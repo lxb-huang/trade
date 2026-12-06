@@ -22,6 +22,13 @@ export interface AuthSessionResponse {
   user: AuthUserInfo | null
   permissions: string[]
   is_superuser: boolean
+  code?: string
+  detail?: string
+  kicked_at?: string | null
+  kicked_ip?: string | null
+  kicked_previous?: boolean
+  previous_login_ip?: string | null
+  previous_login_at?: string | null
 }
 
 export interface PermissionItem {
@@ -350,6 +357,22 @@ export interface OrderBookHealthResponse {
 
 export interface ApiError extends Error {
   status?: number
+  code?: string
+  kicked_at?: string | null
+  kicked_ip?: string | null
+}
+
+export interface UnauthorizedEventPayload {
+  code?: string
+  detail?: string
+  kicked_at?: string | null
+  kicked_ip?: string | null
+}
+
+let unauthorizedHandler: ((payload: UnauthorizedEventPayload) => void) | null = null
+
+export function setUnauthorizedHandler(handler: ((payload: UnauthorizedEventPayload) => void) | null): void {
+  unauthorizedHandler = handler
 }
 
 async function request<T>(url: string, options: RequestInit = {}): Promise<T> {
@@ -366,6 +389,17 @@ async function request<T>(url: string, options: RequestInit = {}): Promise<T> {
   if (!res.ok) {
     const err = new Error(data.detail || `请求失败 (${res.status})`) as ApiError
     err.status = res.status
+    err.code = data.code
+    err.kicked_at = data.kicked_at ?? null
+    err.kicked_ip = data.kicked_ip ?? null
+    if (res.status === 401 && !url.startsWith('/api/auth/login') && unauthorizedHandler) {
+      unauthorizedHandler({
+        code: data.code,
+        detail: data.detail,
+        kicked_at: data.kicked_at ?? null,
+        kicked_ip: data.kicked_ip ?? null,
+      })
+    }
     throw err
   }
   return data as T

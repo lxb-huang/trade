@@ -2,10 +2,12 @@ import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import {
   api,
+  setUnauthorizedHandler,
   type ApiError,
   type AuthUserInfo,
   type MarketPairSnapshot,
   type OverviewPayload,
+  type UnauthorizedEventPayload,
 } from '../api/client'
 import {
   GateDirectWsClient,
@@ -19,6 +21,13 @@ export interface LiveCandle {
   high: number
   low: number
   close: number
+}
+
+export interface SessionNotice {
+  code: string
+  detail: string
+  kickedAt?: string | null
+  kickedIp?: string | null
 }
 
 function round2(n: number): number {
@@ -37,6 +46,7 @@ export const useDashboardStore = defineStore('dashboard', () => {
   const loadingOverview = ref(false)
   const priceFlash = ref<Record<string, 'up' | 'down' | ''>>({})
   const latestCandles = ref<Record<string, LiveCandle>>({})
+  const sessionNotice = ref<SessionNotice | null>(null)
   const directStream = ref<DirectStreamStats>({
     connected: false,
     tickCount: 0,
@@ -48,6 +58,9 @@ export const useDashboardStore = defineStore('dashboard', () => {
   })
 
   let ws: WebSocket | null = null
+  let sessionWs: WebSocket | null = null
+  let sessionReconnectTimer: number | null = null
+  let kickAlertOpen = false
   let directClient: GateDirectWsClient | null = null
   let reconnectTimer: number | null = null
   let fallbackModeTimer: number | null = null
@@ -302,10 +315,77 @@ export const useDashboardStore = defineStore('dashboard', () => {
     return incoming
   }
 
+  function clearSessionNotice() {
+    sessionNotice.value = null
+  }
+
+  function showKickAlertDialog(title: string, detail: string) {
+    if (kickAlertOpen) return
+    kickAlertOpen = true
+    import('element-plus')
+      .then(({ ElMessageBox }) =>
+        ElMessageBox.alert(detail, title, {
+          type: 'warning',
+          confirmButtonText: '重新登录',
+          closeOnClickModal: false,
+          closeOnPressEscape: true,
+        }),
+      )
+      .catch(() => {})
+      .finally(() => {
+        kickAlertOpen = false
+      })
+  }
+
+  function handleSessionInvalidated(payload: UnauthorizedEventPayload = {}) {
+    const wasAuthed = authenticated.value
+    const code = payload.code || 'unauthenticated'
+    const detail =
+      payload.detail ||
+      (code === 'session_kicked'
+        ? '您的账号已在其他设备登录，当前会话已强制下线。'
+        : '登录会话已失效，请重新登录。')
+
+    disconnectWs()
+    clearSessionState()
+
+    if (
+      code === 'session_kicked' ||
+      (wasAuthed && (code === 'session_revoked' || code === 'account_disabled' || code === 'session_expired'))
+    ) {
+      sessionNotice.value = {
+        code,
+        detail,
+        kickedAt: payload.kicked_at ?? null,
+        kickedIp: payload.kicked_ip ?? null,
+      }
+    }
+
+    if (wasAuthed && code === 'session_kicked') {
+      showKickAlertDialog('异地登录下线通知', detail)
+    } else if (wasAuthed && (code === 'session_revoked' || code === 'account_disabled')) {
+      showKickAlertDialog('会话失效通知', detail)
+    }
+  }
+
+  setUnauthorizedHandler((payload) => {
+    handleSessionInvalidated(payload)
+  })
+
   async function checkSession() {
     try {
       const res = await api.me()
       applySessionState(res)
+      if (!res.authenticated && res.code === 'session_kicked') {
+        sessionNotice.value = {
+          code: res.code,
+          detail: res.detail || '您的账号已在其他设备登录，当前会话已强制下线。',
+          kickedAt: res.kicked_at ?? null,
+          kickedIp: res.kicked_ip ?? null,
+        }
+      } else if (res.authenticated) {
+        sessionNotice.value = null
+      }
     } catch {
       clearSessionState()
     } finally {
@@ -315,15 +395,20 @@ export const useDashboardStore = defineStore('dashboard', () => {
 
   async function login(user: string, pass: string) {
     const res = await api.login(user, pass)
+    sessionNotice.value = null
+    kickAlertOpen = false
     applySessionState(res)
     if (hasPermission('overview:view')) {
       fetchOverview().catch(() => {})
       connectWs()
+    } else {
+      connectSessionWs()
     }
   }
 
   async function logout() {
     disconnectWs()
+    sessionNotice.value = null
     try {
       await api.logout()
     } finally {
@@ -344,11 +429,15 @@ export const useDashboardStore = defineStore('dashboard', () => {
         overview.value = mergeOverviewWithDirectCache(data)
         recordPriceTicks(overview.value.market.pairs)
       } catch (err) {
-        const status = (err as ApiError).status
-        if (status === 401) {
-          clearSessionState()
-          disconnectWs()
-        } else if (status === 403) {
+        const apiErr = err as ApiError
+        if (apiErr.status === 401) {
+          handleSessionInvalidated({
+            code: apiErr.code,
+            detail: apiErr.message,
+            kicked_at: apiErr.kicked_at,
+            kicked_ip: apiErr.kicked_ip,
+          })
+        } else if (apiErr.status === 403) {
           overview.value = null
           disconnectWs()
           return
@@ -360,6 +449,74 @@ export const useDashboardStore = defineStore('dashboard', () => {
       }
     })()
     return overviewInFlight
+  }
+
+  function disconnectSessionWs() {
+    if (sessionReconnectTimer !== null) {
+      window.clearTimeout(sessionReconnectTimer)
+      sessionReconnectTimer = null
+    }
+    if (sessionWs) {
+      sessionWs.onclose = null
+      sessionWs.onmessage = null
+      sessionWs.onerror = null
+      sessionWs.close()
+      sessionWs = null
+    }
+  }
+
+  function connectSessionWs(force = false) {
+    if (!authenticated.value || hasPermission('overview:view')) return
+    if (
+      !force &&
+      sessionWs &&
+      (sessionWs.readyState === WebSocket.CONNECTING || sessionWs.readyState === WebSocket.OPEN)
+    ) {
+      return
+    }
+    disconnectSessionWs()
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+    const url = `${proto}//${window.location.host}/ws/session`
+    let opened = false
+    const sock = new WebSocket(url)
+    sessionWs = sock
+    sock.onopen = () => {
+      opened = true
+    }
+    sock.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(ev.data)
+        if (msg.type === 'session_kicked') {
+          handleSessionInvalidated(msg)
+        }
+      } catch {
+        // ignore malformed frame
+      }
+    }
+    sock.onclose = async (ev) => {
+      if (sessionWs !== sock) return
+      sessionWs = null
+      if (ev.code === 4409) {
+        const res = await api.me().catch(() => null)
+        handleSessionInvalidated({
+          code: res?.code || 'session_kicked',
+          detail: res?.detail || '您的账号已在其他设备登录，当前会话已强制下线。',
+          kicked_at: res?.kicked_at ?? null,
+          kicked_ip: res?.kicked_ip ?? null,
+        })
+        return
+      }
+      if (ev.code === 4401) {
+        handleSessionInvalidated({ code: 'session_revoked' })
+        return
+      }
+      if (!opened && authenticated.value) {
+        await checkSession()
+      }
+      if (authenticated.value && !hasPermission('overview:view')) {
+        sessionReconnectTimer = window.setTimeout(() => connectSessionWs(true), 2500)
+      }
+    }
   }
 
   function syncBackendWsMode(directUp: boolean) {
@@ -433,6 +590,10 @@ export const useDashboardStore = defineStore('dashboard', () => {
     ws.onmessage = (ev) => {
       try {
         const msg = JSON.parse(ev.data)
+        if (msg.type === 'session_kicked') {
+          handleSessionInvalidated(msg)
+          return
+        }
         const fastDirect = isDirectStreamFast()
         if (msg.type === 'overview' && msg.data) {
           overview.value = mergeOverviewWithDirectCache(msg.data)
@@ -489,8 +650,18 @@ export const useDashboardStore = defineStore('dashboard', () => {
     }
     ws.onclose = async (ev) => {
       wsConnected.value = false
+      if (ev.code === 4409) {
+        const res = await api.me().catch(() => null)
+        handleSessionInvalidated({
+          code: res?.code || 'session_kicked',
+          detail: res?.detail || '您的账号已在其他设备登录，当前会话已强制下线。',
+          kicked_at: res?.kicked_at ?? null,
+          kicked_ip: res?.kicked_ip ?? null,
+        })
+        return
+      }
       if (ev.code === 4401) {
-        clearSessionState()
+        handleSessionInvalidated({ code: 'session_revoked' })
         return
       }
       if (ev.code === 4403) {
@@ -510,6 +681,7 @@ export const useDashboardStore = defineStore('dashboard', () => {
   }
 
   function disconnectWs() {
+    disconnectSessionWs()
     if (reconnectTimer !== null) {
       window.clearTimeout(reconnectTimer)
       reconnectTimer = null
@@ -571,15 +743,19 @@ export const useDashboardStore = defineStore('dashboard', () => {
     loadingOverview,
     priceFlash,
     latestCandles,
+    sessionNotice,
     directStream,
     hasPermission,
     hasAnyPermission,
     seedLatestCandle,
+    clearSessionNotice,
+    handleSessionInvalidated,
     checkSession,
     login,
     logout,
     fetchOverview,
     connectWs,
+    connectSessionWs,
     disconnectWs,
   }
 })

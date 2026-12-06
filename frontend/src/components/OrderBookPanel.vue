@@ -189,8 +189,10 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { api, type OrderBookSnapshot } from '../api/client'
+import { useDashboardStore } from '../stores/dashboard'
 
 const props = defineProps<{ symbol: string }>()
+const store = useDashboardStore()
 
 const depth = ref<number>(20)
 const slipNotional = ref<number>(5000)
@@ -299,6 +301,11 @@ function connect() {
   sock.onmessage = async (ev) => {
     try {
       const data = JSON.parse(ev.data)
+      if (data.type === 'session_kicked') {
+        cleanup()
+        store.handleSessionInvalidated(data)
+        return
+      }
       if (data.error) {
         errorMsg.value = data.detail || '订单簿流异常'
         return
@@ -315,9 +322,20 @@ function connect() {
     }
   }
 
-  sock.onclose = () => {
+  sock.onclose = async (ev) => {
     if (ws !== sock) return
     ws = null
+    if (ev.code === 4409 || ev.code === 4401) {
+      cleanup()
+      const res = ev.code === 4409 ? await api.me().catch(() => null) : null
+      store.handleSessionInvalidated({
+        code: res?.code || (ev.code === 4409 ? 'session_kicked' : 'session_revoked'),
+        detail: res?.detail,
+        kicked_at: res?.kicked_at ?? null,
+        kicked_ip: res?.kicked_ip ?? null,
+      })
+      return
+    }
     reconnectTimer = window.setTimeout(() => connect(), 2500)
   }
 

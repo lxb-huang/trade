@@ -195,6 +195,7 @@ COMMENT ON COLUMN public.dashboard_users.permissions_json IS '细粒度权限码
 COMMENT ON COLUMN public.dashboard_users.salt IS 'scrypt 密码哈希随机盐（16 字节十六进制）';
 COMMENT ON COLUMN public.dashboard_users.password_hash IS 'scrypt(n=16384,r=8,p=1) 密码派生哈希（十六进制）';
 COMMENT ON COLUMN public.dashboard_users.token_version IS '会话令牌版本号（修改密码、重置密码或禁用账号时自增，使旧 Cookie 立即作废）';
+COMMENT ON COLUMN public.dashboard_users.active_session_id IS '当前唯一生效的登录会话 ID（单点登录/单端互踢核心字段：每次登录刷新，旧会话自动失效并实时被踢下线，登出时清空）';
 COMMENT ON COLUMN public.dashboard_users.notes IS '管理员填写的账号备注说明';
 COMMENT ON COLUMN public.dashboard_users.last_login_at IS '最近一次成功登录时间（北京时间 UTC+8）';
 COMMENT ON COLUMN public.dashboard_users.last_login_ip IS '最近一次成功登录来源 IP';

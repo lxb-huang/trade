@@ -355,6 +355,22 @@ def _validate_password(password: str) -> None:
         raise HTTPException(status_code=400, detail="密码长度不能超过 128 位。")
 
 
+class AuthSessionError(HTTPException):
+    """带结构化失效原因码（如单端互踢 session_kicked）的 401 鉴权异常。"""
+
+    def __init__(
+        self,
+        detail: str = "未登录或登录已过期",
+        code: str = "unauthenticated",
+        kicked_at: str | None = None,
+        kicked_ip: str | None = None,
+    ) -> None:
+        super().__init__(status_code=status.HTTP_401_UNAUTHORIZED, detail=detail)
+        self.code = code
+        self.kicked_at = kicked_at
+        self.kicked_ip = kicked_ip
+
+
 def _row_to_user(row: dict[str, Any], include_secrets: bool = False) -> dict[str, Any]:
     is_super = bool(row.get("is_superuser"))
     is_active = bool(row.get("is_active"))
@@ -362,6 +378,7 @@ def _row_to_user(row: dict[str, Any], include_secrets: bool = False) -> dict[str
     raw_perms = _parse_json_list(row.get("permissions_json"))
     perms = normalize_permissions(raw_perms, is_superuser=is_super)
     role_meta = ROLE_PRESETS.get(role) or ROLE_PRESETS["custom"]
+    active_sid = str(row.get("active_session_id") or "")
     user: dict[str, Any] = {
         "id": int(row["id"]),
         "username": str(row["username"]),
@@ -383,6 +400,7 @@ def _row_to_user(row: dict[str, Any], include_secrets: bool = False) -> dict[str
     if include_secrets:
         user["salt"] = str(row["salt"])
         user["password_hash"] = str(row["password_hash"])
+        user["active_session_id"] = active_sid
     return user
 
 
@@ -471,6 +489,7 @@ class AuthManager:
                     salt VARCHAR(64) NOT NULL,
                     password_hash VARCHAR(128) NOT NULL,
                     token_version INTEGER NOT NULL DEFAULT 1,
+                    active_session_id VARCHAR(64) NOT NULL DEFAULT '',
                     notes TEXT NOT NULL DEFAULT '',
                     last_login_at VARCHAR(32),
                     last_login_ip VARCHAR(64),
@@ -492,6 +511,7 @@ class AuthManager:
                     salt TEXT NOT NULL,
                     password_hash TEXT NOT NULL,
                     token_version INTEGER NOT NULL DEFAULT 1,
+                    active_session_id TEXT NOT NULL DEFAULT '',
                     notes TEXT NOT NULL DEFAULT '',
                     last_login_at TEXT,
                     last_login_ip TEXT,
@@ -539,6 +559,26 @@ class AuthManager:
                 conn.execute(text(users_ddl))
                 conn.execute(text(meta_ddl))
                 conn.execute(text(audit_ddl))
+                # 兼容既有数据库平滑升级：补齐单端互踢所需的 active_session_id 字段
+                if is_pg:
+                    conn.execute(
+                        text(
+                            "ALTER TABLE dashboard_users "
+                            "ADD COLUMN IF NOT EXISTS active_session_id VARCHAR(64) NOT NULL DEFAULT ''"
+                        )
+                    )
+                else:
+                    cols = {
+                        str(r[1])
+                        for r in conn.execute(text("PRAGMA table_info(dashboard_users)")).fetchall()
+                    }
+                    if "active_session_id" not in cols:
+                        conn.execute(
+                            text(
+                                "ALTER TABLE dashboard_users "
+                                "ADD COLUMN active_session_id TEXT NOT NULL DEFAULT ''"
+                            )
+                        )
                 conn.execute(
                     text("CREATE INDEX IF NOT EXISTS idx_dashboard_users_active ON dashboard_users (is_active)")
                 )
@@ -767,7 +807,13 @@ class AuthManager:
                 detail="登录失败次数过多，请 5 分钟后再试。",
             )
 
-    def authenticate(self, username: str, password: str, client_ip: str) -> dict[str, Any]:
+    def authenticate_login(
+        self,
+        username: str,
+        password: str,
+        client_ip: str,
+    ) -> tuple[dict[str, Any], str, dict[str, Any]]:
+        """校验账号密码并签发全局唯一 active_session_id（单端互踢：自动顶掉旧会话）。"""
         self.check_rate_limit(client_ip)
         row = self._fetch_user_row_by_username(username)
         if not row:
@@ -786,20 +832,36 @@ class AuthManager:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="该账号已被禁用，请联系管理员。")
 
         self._failed_logins.pop(client_ip, None)
+        prev_sid = str(row.get("active_session_id") or "")
+        prev_ip = row.get("last_login_ip")
+        prev_at = row.get("last_login_at")
+        new_sid = secrets.token_hex(16)
         now = _now_str()
+        clean_ip = client_ip[:64]
+
         db_url = self.ensure_initialized()
         eng = _get_sa_engine(db_url)
         with eng.begin() as conn:
             conn.execute(
                 text(
-                    "UPDATE dashboard_users SET last_login_at = :now, last_login_ip = :ip "
-                    "WHERE id = :uid"
+                    "UPDATE dashboard_users SET active_session_id = :sid, "
+                    "last_login_at = :now, last_login_ip = :ip WHERE id = :uid"
                 ),
-                {"now": now, "ip": client_ip[:64], "uid": int(row["id"])},
+                {"sid": new_sid, "now": now, "ip": clean_ip, "uid": int(row["id"])},
             )
+        row["active_session_id"] = new_sid
         row["last_login_at"] = now
-        row["last_login_ip"] = client_ip[:64]
-        return _row_to_user(row)
+        row["last_login_ip"] = clean_ip
+        kick_info = {
+            "kicked_previous": bool(prev_sid),
+            "previous_login_ip": prev_ip,
+            "previous_login_at": prev_at,
+        }
+        return _row_to_user(row), new_sid, kick_info
+
+    def authenticate(self, username: str, password: str, client_ip: str) -> dict[str, Any]:
+        user, _, _ = self.authenticate_login(username, password, client_ip)
+        return user
 
     def verify_credentials(self, username: str, password: str, client_ip: str) -> bool:
         try:
@@ -810,12 +872,17 @@ class AuthManager:
                 raise
             return False
 
-    def create_token_for_user(self, user: dict[str, Any]) -> str:
+    def create_token_for_user(self, user: dict[str, Any], session_id: str | None = None) -> str:
         secret_key = self._get_secret_key()
+        sid = session_id
+        if sid is None:
+            row = self._fetch_user_row_by_id(int(user["id"]))
+            sid = str(row.get("active_session_id") or "") if row else ""
         payload = {
             "uid": int(user["id"]),
             "sub": str(user["username"]),
             "ver": int(user.get("token_version", 1)),
+            "sid": sid,
             "exp": int(time.time()) + SESSION_TTL_SECONDS,
         }
         raw = base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode("utf-8")).decode("ascii")
@@ -828,23 +895,37 @@ class AuthManager:
             raise HTTPException(status_code=401, detail="用户不存在")
         return self.create_token_for_user(user)
 
-    def verify_token_user(self, token: str | None) -> dict[str, Any] | None:
+    def verify_token_status(self, token: str | None) -> dict[str, Any]:
+        """校验会话令牌并返回细粒度状态（区分未登录、过期、单端互踢、改密/强制下线、禁用）。"""
+        invalid_res = {
+            "valid": False,
+            "user": None,
+            "session_id": "",
+            "code": "unauthenticated",
+            "detail": "未登录或登录已过期",
+            "kicked_at": None,
+            "kicked_ip": None,
+        }
         if not token or "." not in token:
-            return None
+            return invalid_res
         try:
             secret_key = self._get_secret_key()
         except Exception:
-            return None
+            return invalid_res
         raw, sig = token.rsplit(".", 1)
         expected = hmac.new(secret_key.encode("utf-8"), raw.encode("ascii"), hashlib.sha256).hexdigest()
         if not hmac.compare_digest(sig, expected):
-            return None
+            return invalid_res
         try:
             payload = json.loads(base64.urlsafe_b64decode(raw.encode("ascii")).decode("utf-8"))
         except Exception:
-            return None
+            return invalid_res
         if int(payload.get("exp", 0)) < int(time.time()):
-            return None
+            return {
+                **invalid_res,
+                "code": "session_expired",
+                "detail": "登录已过期，请重新登录",
+            }
 
         uid = payload.get("uid")
         sub = payload.get("sub")
@@ -852,18 +933,95 @@ class AuthManager:
         if row is None and isinstance(sub, str):
             row = self._fetch_user_row_by_username(sub)
         if not row:
-            return None
+            return invalid_res
         if isinstance(sub, str) and str(row["username"]) != sub:
-            return None
+            return invalid_res
         if not bool(row.get("is_active")):
-            return None
+            return {
+                **invalid_res,
+                "code": "account_disabled",
+                "detail": "该账号已被禁用，请联系管理员。",
+            }
         if int(payload.get("ver", 0)) != int(row.get("token_version") or 1):
-            return None
-        return _row_to_user(row)
+            return {
+                **invalid_res,
+                "code": "session_revoked",
+                "detail": "登录会话已失效（密码已变更或已被强制下线），请重新登录。",
+            }
+
+        token_sid = str(payload.get("sid") or "")
+        db_sid = str(row.get("active_session_id") or "")
+        if db_sid and token_sid != db_sid:
+            kicked_at = row.get("last_login_at")
+            kicked_ip = row.get("last_login_ip")
+            when_part = f"于 {kicked_at} " if kicked_at else ""
+            ip_part = f"（IP: {kicked_ip}）" if kicked_ip else ""
+            return {
+                "valid": False,
+                "user": None,
+                "session_id": token_sid,
+                "code": "session_kicked",
+                "detail": f"您的账号已{when_part}在其他设备{ip_part}登录，当前会话已强制下线。",
+                "kicked_at": kicked_at,
+                "kicked_ip": kicked_ip,
+            }
+        if not db_sid and token_sid:
+            return {
+                "valid": False,
+                "user": None,
+                "session_id": token_sid,
+                "code": "session_revoked",
+                "detail": "当前会话已退出或失效，请重新登录。",
+                "kicked_at": None,
+                "kicked_ip": None,
+            }
+
+        return {
+            "valid": True,
+            "user": _row_to_user(row),
+            "session_id": token_sid,
+            "code": "ok",
+            "detail": "",
+            "kicked_at": None,
+            "kicked_ip": None,
+        }
+
+    def verify_token_user(self, token: str | None) -> dict[str, Any] | None:
+        res = self.verify_token_status(token)
+        return res["user"] if res["valid"] else None
 
     def verify_token(self, token: str | None) -> str | None:
         user = self.verify_token_user(token)
         return str(user["username"]) if user else None
+
+    def logout_token(self, token: str | None, client_ip: str = "") -> tuple[dict[str, Any] | None, str]:
+        """注销当前有效会话；若旧会话早已被新设备顶掉，则不清空新设备的 active_session_id。"""
+        res = self.verify_token_status(token)
+        if not res["valid"] or not res["user"]:
+            return None, ""
+        user = res["user"]
+        sid = str(res.get("session_id") or "")
+        db_url = self.ensure_initialized()
+        eng = _get_sa_engine(db_url)
+        with eng.begin() as conn:
+            if sid:
+                conn.execute(
+                    text(
+                        "UPDATE dashboard_users SET active_session_id = '' "
+                        "WHERE id = :uid AND active_session_id = :sid"
+                    ),
+                    {"uid": int(user["id"]), "sid": sid},
+                )
+            else:
+                conn.execute(
+                    text(
+                        "UPDATE dashboard_users SET active_session_id = '', "
+                        "token_version = token_version + 1 WHERE id = :uid"
+                    ),
+                    {"uid": int(user["id"])},
+                )
+        self.record_audit(user["username"], "logout", "用户主动退出登录并注销会话", client_ip)
+        return user, sid
 
     def change_password(
         self,
@@ -882,6 +1040,7 @@ class AuthManager:
         salt = secrets.token_hex(16)
         new_hash = _hash_password(new_password, salt)
         new_ver = int(row.get("token_version") or 1) + 1
+        new_sid = secrets.token_hex(16)
         now = _now_str()
 
         db_url = self.ensure_initialized()
@@ -890,11 +1049,11 @@ class AuthManager:
             conn.execute(
                 text(
                     "UPDATE dashboard_users SET salt = :salt, password_hash = :ph, "
-                    "token_version = :ver, updated_at = :now WHERE id = :uid"
+                    "token_version = :ver, active_session_id = :sid, updated_at = :now WHERE id = :uid"
                 ),
-                {"salt": salt, "ph": new_hash, "ver": new_ver, "now": now, "uid": int(row["id"])},
+                {"salt": salt, "ph": new_hash, "ver": new_ver, "sid": new_sid, "now": now, "uid": int(row["id"])},
             )
-        self.record_audit(str(row["username"]), "change_password", "用户已修改本人登录密码", client_ip)
+        self.record_audit(str(row["username"]), "change_password", "用户已修改本人登录密码并刷新唯一会话", client_ip)
         updated = self.get_user_by_id(int(row["id"]))
         assert updated is not None
         return updated
@@ -1148,8 +1307,10 @@ class AuthManager:
         is_pg = _is_postgres(db_url)
         now = _now_str()
 
-        # 若禁用了账号，递增 token_version 立即强制下线
-        next_ver = target["token_version"] + (1 if (target["is_active"] and not next_active) else 0)
+        # 若禁用了账号，递增 token_version 并清空 active_session_id 立即强制下线
+        disabling = target["is_active"] and not next_active
+        next_ver = target["token_version"] + (1 if disabling else 0)
+        next_sid = "" if disabling else str(target_row.get("active_session_id") or "")
 
         with eng.begin() as conn:
             if target["is_superuser"] and target["is_active"] and (not next_super or not next_active):
@@ -1166,6 +1327,7 @@ class AuthManager:
                     permissions_json = CAST(:permissions_json AS jsonb),
                     notes = :notes,
                     token_version = :token_version,
+                    active_session_id = :active_session_id,
                     updated_at = :updated_at
                 WHERE id = :uid
                 """
@@ -1179,6 +1341,7 @@ class AuthManager:
                     permissions_json = :permissions_json,
                     notes = :notes,
                     token_version = :token_version,
+                    active_session_id = :active_session_id,
                     updated_at = :updated_at
                 WHERE id = :uid
                 """
@@ -1193,6 +1356,7 @@ class AuthManager:
                     "permissions_json": json.dumps(next_perms),
                     "notes": next_notes,
                     "token_version": next_ver,
+                    "active_session_id": next_sid,
                     "updated_at": now,
                     "uid": user_id,
                 },
@@ -1234,7 +1398,7 @@ class AuthManager:
             conn.execute(
                 text(
                     "UPDATE dashboard_users SET salt = :salt, password_hash = :ph, "
-                    "token_version = :ver, updated_at = :now WHERE id = :uid"
+                    "token_version = :ver, active_session_id = '', updated_at = :now WHERE id = :uid"
                 ),
                 {"salt": salt, "ph": new_hash, "ver": new_ver, "now": now, "uid": user_id},
             )
@@ -1297,10 +1461,15 @@ def require_auth_user(
     session_cookie: str | None = Cookie(default=None, alias=COOKIE_NAME),
 ) -> dict[str, Any]:
     token = extract_token(request, session_cookie)
-    user = auth_manager.verify_token_user(token)
-    if not user:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="未登录或登录已过期")
-    return user
+    res = auth_manager.verify_token_status(token)
+    if not res["valid"] or not res["user"]:
+        raise AuthSessionError(
+            detail=res["detail"] or "未登录或登录已过期",
+            code=res["code"] or "unauthenticated",
+            kicked_at=res.get("kicked_at"),
+            kicked_ip=res.get("kicked_ip"),
+        )
+    return res["user"]
 
 
 def require_user(user: dict[str, Any] = Depends(require_auth_user)) -> str:

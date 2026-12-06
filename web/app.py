@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import pathlib
+from collections import defaultdict
 from contextlib import asynccontextmanager
 from typing import Literal
 
@@ -16,6 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from web.auth import (
+    AuthSessionError,
     COOKIE_NAME,
     SESSION_TTL_SECONDS,
     auth_manager,
@@ -163,9 +165,125 @@ class ResetUserPasswordRequest(BaseModel):
 
 
 COOKIE_SECURE = os.environ.get("DASHBOARD_COOKIE_SECURE", "0") == "1"
+WS_CLOSE_UNAUTHENTICATED = 4401
+WS_CLOSE_FORBIDDEN = 4403
+WS_CLOSE_SESSION_KICKED = 4409
+
+
+class SessionConnectionHub:
+    """维护在线 WebSocket 会话连接，实现同账号新登录时毫秒级实时踢下旧会话。"""
+
+    def __init__(self) -> None:
+        self._connections: dict[int, list[tuple[str, WebSocket]]] = defaultdict(list)
+
+    def register(self, user_id: int, session_id: str, websocket: WebSocket) -> tuple[str, WebSocket]:
+        entry = (session_id, websocket)
+        self._connections[user_id].append(entry)
+        return entry
+
+    def unregister(self, user_id: int, entry: tuple[str, WebSocket]) -> None:
+        conns = self._connections.get(user_id)
+        if not conns:
+            return
+        try:
+            conns.remove(entry)
+        except ValueError:
+            pass
+        if not conns:
+            self._connections.pop(user_id, None)
+
+    async def _notify_and_close(
+        self,
+        entries: list[tuple[str, WebSocket]],
+        *,
+        code: str,
+        detail: str,
+        kicked_at: str | None = None,
+        kicked_ip: str | None = None,
+    ) -> int:
+        close_code = WS_CLOSE_SESSION_KICKED if code == "session_kicked" else WS_CLOSE_UNAUTHENTICATED
+        payload = {
+            "type": "session_kicked",
+            "code": code,
+            "detail": detail,
+            "kicked_at": kicked_at,
+            "kicked_ip": kicked_ip,
+        }
+        closed = 0
+        for _, ws in entries:
+            try:
+                await ws.send_json(payload)
+            except Exception:
+                pass
+            try:
+                await ws.close(code=close_code)
+            except Exception:
+                pass
+            closed += 1
+        return closed
+
+    async def kick_other_sessions(
+        self,
+        user_id: int,
+        keep_session_id: str,
+        *,
+        code: str = "session_kicked",
+        detail: str,
+        kicked_at: str | None = None,
+        kicked_ip: str | None = None,
+    ) -> int:
+        conns = list(self._connections.get(user_id, []))
+        targets = [entry for entry in conns if not keep_session_id or entry[0] != keep_session_id]
+        if not targets:
+            return 0
+        return await self._notify_and_close(
+            targets,
+            code=code,
+            detail=detail,
+            kicked_at=kicked_at,
+            kicked_ip=kicked_ip,
+        )
+
+    async def kick_session(
+        self,
+        user_id: int,
+        session_id: str,
+        *,
+        code: str = "session_revoked",
+        detail: str,
+    ) -> int:
+        conns = list(self._connections.get(user_id, []))
+        targets = [entry for entry in conns if not session_id or entry[0] == session_id]
+        if not targets:
+            return 0
+        return await self._notify_and_close(targets, code=code, detail=detail)
+
+
+session_hub = SessionConnectionHub()
+
+
+@app.exception_handler(AuthSessionError)
+async def auth_session_error_handler(_: Request, exc: AuthSessionError):
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={
+            "detail": exc.detail,
+            "code": exc.code,
+            "kicked_at": exc.kicked_at,
+            "kicked_ip": exc.kicked_ip,
+        },
+    )
 
 
 def _client_ip(request: Request) -> str:
+    xff = request.headers.get("x-forwarded-for", "").strip()
+    if xff:
+        first = xff.split(",")[0].strip()
+        if first:
+            return first
+    xri = request.headers.get("x-real-ip", "").strip()
+    if xri:
+        return xri
     return request.client.host if request.client else "unknown"
 
 
@@ -173,10 +291,24 @@ def _client_ip(request: Request) -> str:
 
 
 @app.post("/api/auth/login")
-def login(payload: LoginRequest, request: Request, response: Response):
+async def login(payload: LoginRequest, request: Request, response: Response):
     ip = _client_ip(request)
-    user = auth_manager.authenticate(payload.username, payload.password, ip)
-    token = auth_manager.create_token_for_user(user)
+    user, session_id, kick_info = await asyncio.to_thread(
+        auth_manager.authenticate_login, payload.username, payload.password, ip
+    )
+    token = await asyncio.to_thread(auth_manager.create_token_for_user, user, session_id)
+    kicked_at = user.get("last_login_at")
+    when_part = f"于 {kicked_at} " if kicked_at else ""
+    ip_part = f"（IP: {ip}）" if ip else ""
+    kick_detail = f"您的账号已{when_part}在其他设备{ip_part}登录，当前会话已强制下线。"
+    await session_hub.kick_other_sessions(
+        user["id"],
+        keep_session_id=session_id,
+        code="session_kicked",
+        detail=kick_detail,
+        kicked_at=kicked_at,
+        kicked_ip=ip,
+    )
     response.set_cookie(
         key=COOKIE_NAME,
         value=token,
@@ -185,38 +317,58 @@ def login(payload: LoginRequest, request: Request, response: Response):
         secure=COOKIE_SECURE,
         samesite="lax",
     )
-    auth_manager.record_audit(user["username"], "login", f"登录后台（角色: {user['role_label']}）", ip)
+    audit_suffix = "，并踢下先前在线会话" if kick_info["kicked_previous"] else ""
+    await asyncio.to_thread(
+        auth_manager.record_audit,
+        user["username"],
+        "login",
+        f"登录后台（角色: {user['role_label']}{audit_suffix}）",
+        ip,
+    )
     return {
         "authenticated": True,
         "username": user["username"],
         "user": user,
         "permissions": user["permissions"],
         "is_superuser": user["is_superuser"],
+        "kicked_previous": kick_info["kicked_previous"],
+        "previous_login_ip": kick_info["previous_login_ip"],
+        "previous_login_at": kick_info["previous_login_at"],
     }
 
 
 @app.post("/api/auth/logout")
-def logout(request: Request, response: Response):
+async def logout(request: Request, response: Response):
     token = extract_token(request, request.cookies.get(COOKIE_NAME))
-    user = auth_manager.verify_token_user(token)
-    actor = user["username"] if user else "anonymous"
+    user, session_id = await asyncio.to_thread(auth_manager.logout_token, token, _client_ip(request))
     response.delete_cookie(key=COOKIE_NAME)
-    auth_manager.record_audit(actor, "logout", "用户退出登录", _client_ip(request))
+    if user:
+        await session_hub.kick_session(
+            user["id"],
+            session_id,
+            code="session_revoked",
+            detail="当前账号已退出登录。",
+        )
     return {"authenticated": False}
 
 
 @app.get("/api/auth/me")
 def me(request: Request):
     token = extract_token(request, request.cookies.get(COOKIE_NAME))
-    user = auth_manager.verify_token_user(token)
-    if not user:
+    res = auth_manager.verify_token_status(token)
+    if not res["valid"] or not res["user"]:
         return {
             "authenticated": False,
             "username": None,
             "user": None,
             "permissions": [],
             "is_superuser": False,
+            "code": res["code"],
+            "detail": res["detail"],
+            "kicked_at": res.get("kicked_at"),
+            "kicked_ip": res.get("kicked_ip"),
         }
+    user = res["user"]
     return {
         "authenticated": True,
         "username": user["username"],
@@ -626,17 +778,67 @@ def _build_fast_overview_payload() -> dict:
     }
 
 
+@app.websocket("/ws/session")
+async def ws_session(websocket: WebSocket):
+    """轻量单点登录会话保活通道（适用于未连接 /ws/live 的受限权限用户，实时接收互踢通知）。"""
+    token = websocket.cookies.get(COOKIE_NAME)
+    auth_res = await asyncio.to_thread(auth_manager.verify_token_status, token)
+    if not auth_res["valid"] or not auth_res["user"]:
+        close_code = WS_CLOSE_SESSION_KICKED if auth_res["code"] == "session_kicked" else WS_CLOSE_UNAUTHENTICATED
+        await websocket.close(code=close_code)
+        return
+    user = auth_res["user"]
+    session_id = str(auth_res.get("session_id") or "")
+    await websocket.accept()
+    hub_entry = session_hub.register(int(user["id"]), session_id, websocket)
+    try:
+        while True:
+            try:
+                await asyncio.wait_for(websocket.receive_text(), timeout=10.0)
+            except asyncio.TimeoutError:
+                check = await asyncio.to_thread(auth_manager.verify_token_status, token)
+                if not check["valid"]:
+                    close_code = (
+                        WS_CLOSE_SESSION_KICKED if check["code"] == "session_kicked" else WS_CLOSE_UNAUTHENTICATED
+                    )
+                    try:
+                        await websocket.send_json({
+                            "type": "session_kicked",
+                            "code": check["code"],
+                            "detail": check["detail"],
+                            "kicked_at": check.get("kicked_at"),
+                            "kicked_ip": check.get("kicked_ip"),
+                        })
+                    except Exception:
+                        pass
+                    try:
+                        await websocket.close(code=close_code)
+                    except Exception:
+                        pass
+                    return
+    except WebSocketDisconnect:
+        return
+    except Exception:
+        return
+    finally:
+        session_hub.unregister(int(user["id"]), hub_entry)
+
+
 @app.websocket("/ws/live")
 async def ws_live(websocket: WebSocket):
     token = websocket.cookies.get(COOKIE_NAME)
-    user = auth_manager.verify_token_user(token)
-    if not user:
-        await websocket.close(code=4401)
+    auth_res = await asyncio.to_thread(auth_manager.verify_token_status, token)
+    if not auth_res["valid"] or not auth_res["user"]:
+        close_code = WS_CLOSE_SESSION_KICKED if auth_res["code"] == "session_kicked" else WS_CLOSE_UNAUTHENTICATED
+        await websocket.close(code=close_code)
         return
+    user = auth_res["user"]
+    session_id = str(auth_res.get("session_id") or "")
     if not user_has_permission(user, "overview:view"):
-        await websocket.close(code=4403)
+        await websocket.close(code=WS_CLOSE_FORBIDDEN)
         return
     await websocket.accept()
+    hub_entry = session_hub.register(int(user["id"]), session_id, websocket)
 
     # mode="sync": 浏览器已高速直连 Gate 60fps，仅每 3 秒下发轻量状态同步
     # mode="full": 浏览器未开 VPN / 直连 Gate 较慢或断流时的东京极速中继流（30fps / 33ms）
@@ -657,11 +859,14 @@ async def ws_live(websocket: WebSocket):
                         mode_event.set()
         except Exception:
             return
+        finally:
+            mode_event.set()
 
     recv_task = asyncio.create_task(_recv_control())
     last_seq = -1
     last_full_sync = 0.0
     last_tick_push = 0.0
+    last_auth_check = 0.0
     min_tick_interval = 0.033  # 东京极速中继流 ~30fps（33ms），无 VPN 访问 ilxb.cn 同样丝滑实时
     try:
         # 建连瞬间立即下发完整快照（缓存已热时 <1ms）
@@ -677,15 +882,42 @@ async def ws_live(websocket: WebSocket):
         })
         last_full_sync = asyncio.get_running_loop().time()
         last_tick_push = last_full_sync
+        last_auth_check = last_full_sync
         last_seq = market_service._tick_seq
 
-        while True:
+        while not recv_task.done():
+            now_check = asyncio.get_running_loop().time()
+            if now_check - last_auth_check >= 10.0:
+                last_auth_check = now_check
+                check = await asyncio.to_thread(auth_manager.verify_token_status, token)
+                if not check["valid"]:
+                    close_code = (
+                        WS_CLOSE_SESSION_KICKED if check["code"] == "session_kicked" else WS_CLOSE_UNAUTHENTICATED
+                    )
+                    try:
+                        await websocket.send_json({
+                            "type": "session_kicked",
+                            "code": check["code"],
+                            "detail": check["detail"],
+                            "kicked_at": check.get("kicked_at"),
+                            "kicked_ip": check.get("kicked_ip"),
+                        })
+                    except Exception:
+                        pass
+                    try:
+                        await websocket.close(code=close_code)
+                    except Exception:
+                        pass
+                    return
+
             if mode_state["mode"] == "sync":
                 mode_event.clear()
                 try:
                     await asyncio.wait_for(mode_event.wait(), timeout=0.5)
                 except asyncio.TimeoutError:
                     pass
+                if recv_task.done():
+                    break
                 if mode_state["mode"] != "sync":
                     continue
                 now = asyncio.get_running_loop().time()
@@ -702,6 +934,8 @@ async def ws_live(websocket: WebSocket):
                 continue
 
             new_seq = await market_service.wait_for_tick(last_seq, timeout=0.5)
+            if recv_task.done():
+                break
             now = asyncio.get_running_loop().time()
 
             # 每 3 秒同步一次后台已缓存的持仓/进程心跳（纯内存 <0.1ms，绝不阻塞价格流）
@@ -746,6 +980,7 @@ async def ws_live(websocket: WebSocket):
     except Exception:
         return
     finally:
+        session_hub.unregister(int(user["id"]), hub_entry)
         recv_task.cancel()
 
 
@@ -755,14 +990,18 @@ async def ws_orderbook_proxy(websocket: WebSocket, symbol: str):
     import websockets
 
     token = websocket.cookies.get(COOKIE_NAME)
-    user = auth_manager.verify_token_user(token)
-    if not user:
-        await websocket.close(code=4401)
+    auth_res = await asyncio.to_thread(auth_manager.verify_token_status, token)
+    if not auth_res["valid"] or not auth_res["user"]:
+        close_code = WS_CLOSE_SESSION_KICKED if auth_res["code"] == "session_kicked" else WS_CLOSE_UNAUTHENTICATED
+        await websocket.close(code=close_code)
         return
+    user = auth_res["user"]
+    session_id = str(auth_res.get("session_id") or "")
     if not (user_has_permission(user, "overview:view") or user_has_permission(user, "charts:view")):
-        await websocket.close(code=4403)
+        await websocket.close(code=WS_CLOSE_FORBIDDEN)
         return
     await websocket.accept()
+    hub_entry = session_hub.register(int(user["id"]), session_id, websocket)
 
     try:
         depth = int(websocket.query_params.get("depth", "20"))
@@ -808,6 +1047,7 @@ async def ws_orderbook_proxy(websocket: WebSocket, symbol: str):
         except Exception:
             pass
     finally:
+        session_hub.unregister(int(user["id"]), hub_entry)
         drain_task.cancel()
 
 

@@ -30,6 +30,30 @@
       <div class="lumen-energy-bar mb-6"><b></b></div>
 
       <div
+        v-if="store.sessionNotice"
+        class="mb-4 px-3.5 py-2.5 rounded-lg bg-amber-950/60 border border-amber-500/45 text-amber-200 text-xs flex items-start gap-2"
+      >
+        <svg class="w-4 h-4 shrink-0 text-amber-400 mt-0.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
+          <line x1="12" y1="9" x2="12" y2="13" />
+          <line x1="12" y1="17" x2="12.01" y2="17" />
+        </svg>
+        <div class="flex-1 leading-5">
+          <div class="font-medium text-amber-100">
+            {{ store.sessionNotice.code === 'session_kicked' ? '异地登录下线通知' : '会话失效提示' }}
+          </div>
+          <div class="mt-0.5 text-amber-200/90">{{ store.sessionNotice.detail }}</div>
+        </div>
+        <button
+          type="button"
+          class="text-amber-300/70 hover:text-amber-100 text-xs px-1"
+          @click="store.clearSessionNotice()"
+        >
+          ×
+        </button>
+      </div>
+
+      <div
         v-if="errorMsg"
         class="mb-4 px-3.5 py-2.5 rounded-lg bg-rose-950/60 border border-rose-500/40 text-rose-300 text-xs flex items-center gap-2"
       >

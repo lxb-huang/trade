@@ -597,6 +597,124 @@ class WebDashboardTest(unittest.TestCase):
             self.assertEqual(res_s.status_code, 200)
             self.assertEqual(res_s.json()["estimate"]["side"], "buy")
 
+    def test_single_session_mutual_kickout_http_ws_and_migration(self) -> None:
+        from starlette.websockets import WebSocketDisconnect
+
+        # 1. 设备 A 登录（无历史在线会话）
+        client_a = TestClient(web_app.app)
+        res_a = client_a.post(
+            "/api/auth/login",
+            json={"username": "admin", "password": "StrongPass123!"},
+            headers={"X-Forwarded-For": "198.51.100.10"},
+        )
+        self.assertEqual(res_a.status_code, 200)
+        self.assertFalse(res_a.json()["kicked_previous"])
+        self.assertEqual(client_a.get("/api/overview").status_code, 200)
+
+        # 2. 设备 A 保持 WebSocket 在线期间，设备 B 用同一账号登录 -> 设备 A 立即收到互踢消息并被 4409 断开
+        client_b = TestClient(web_app.app)
+        with client_a.websocket_connect("/ws/session") as ws_a:
+            res_b = client_b.post(
+                "/api/auth/login",
+                json={"username": "admin", "password": "StrongPass123!"},
+                headers={"X-Forwarded-For": "203.0.113.88"},
+            )
+            self.assertEqual(res_b.status_code, 200)
+            self.assertTrue(res_b.json()["kicked_previous"])
+            self.assertEqual(res_b.json()["previous_login_ip"], "198.51.100.10")
+
+            kick_msg = ws_a.receive_json()
+            self.assertEqual(kick_msg["type"], "session_kicked")
+            self.assertEqual(kick_msg["code"], "session_kicked")
+            self.assertEqual(kick_msg["kicked_ip"], "203.0.113.88")
+            with self.assertRaises(WebSocketDisconnect) as ws_ctx:
+                ws_a.receive_text()
+            self.assertEqual(ws_ctx.exception.code, 4409)
+
+        # 3. 设备 A 后续 HTTP 接口与 /api/auth/me 均明确返回 session_kicked，WS 重连返回 4409
+        ov_a = client_a.get("/api/overview")
+        self.assertEqual(ov_a.status_code, 401)
+        self.assertEqual(ov_a.json()["code"], "session_kicked")
+        self.assertEqual(ov_a.json()["kicked_ip"], "203.0.113.88")
+
+        me_a = client_a.get("/api/auth/me").json()
+        self.assertFalse(me_a["authenticated"])
+        self.assertEqual(me_a["code"], "session_kicked")
+        self.assertEqual(me_a["kicked_ip"], "203.0.113.88")
+
+        with self.assertRaises(WebSocketDisconnect) as reconnect_ctx:
+            with client_a.websocket_connect("/ws/live"):
+                pass
+        self.assertEqual(reconnect_ctx.exception.code, 4409)
+
+        # 4. 已被踢下线的设备 A 调用退出接口，不能误清空设备 B 的活跃会话
+        self.assertEqual(client_a.post("/api/auth/logout").status_code, 200)
+        self.assertEqual(client_b.get("/api/overview").status_code, 200)
+        self.assertTrue(client_b.get("/api/auth/me").json()["authenticated"])
+
+        # 5. 设备 B 主动退出后，即便重放旧 Cookie 也必须失效（session_revoked）
+        cookie_b = client_b.cookies.get(COOKIE_NAME)
+        self.assertTrue(cookie_b)
+        self.assertEqual(client_b.post("/api/auth/logout").status_code, 200)
+        replay = TestClient(web_app.app, cookies={COOKIE_NAME: cookie_b})
+        replay_res = replay.get("/api/overview")
+        self.assertEqual(replay_res.status_code, 401)
+        self.assertEqual(replay_res.json()["code"], "session_revoked")
+
+        # 6. 验证缺少 active_session_id 列的既有老数据库能够平滑自动补列升级
+        old_db = Path(self.tmp.name) / "old_schema.sqlite"
+        con = sqlite3.connect(old_db)
+        con.execute(
+            """
+            CREATE TABLE dashboard_users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT UNIQUE NOT NULL,
+                display_name TEXT NOT NULL DEFAULT '',
+                role TEXT NOT NULL DEFAULT 'viewer',
+                is_superuser INTEGER NOT NULL DEFAULT 0,
+                is_active INTEGER NOT NULL DEFAULT 1,
+                permissions_json TEXT NOT NULL DEFAULT '[]',
+                salt TEXT NOT NULL,
+                password_hash TEXT NOT NULL,
+                token_version INTEGER NOT NULL DEFAULT 1,
+                notes TEXT NOT NULL DEFAULT '',
+                last_login_at TEXT,
+                last_login_ip TEXT,
+                created_by TEXT NOT NULL DEFAULT 'system',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        salt = "11223344556677889900aabbccddeeff"
+        con.execute(
+            "INSERT INTO dashboard_users (username, display_name, role, is_superuser, is_active, "
+            "permissions_json, salt, password_hash, token_version, notes, created_by, created_at, updated_at) "
+            "VALUES ('old_admin', '老超管', 'super_admin', 1, 1, '[]', ?, ?, 1, '', 'system', '2026-12-01', '2026-12-01')",
+            (salt, _hash_password("OldSchemaPass99!", salt)),
+        )
+        con.commit()
+        con.close()
+
+        old_url = f"sqlite:///{old_db.as_posix()}"
+
+        def _cleanup_old() -> None:
+            eng = trade_service._sa_engines.pop(old_url, None)
+            if eng is not None:
+                eng.dispose()
+
+        self.addCleanup(_cleanup_old)
+        upgraded = AuthManager(db_url=old_url, auth_file=Path(self.tmp.name) / "none.json")
+        u1, sid1, info1 = upgraded.authenticate_login("old_admin", "OldSchemaPass99!", "10.0.0.1")
+        self.assertTrue(sid1)
+        self.assertFalse(info1["kicked_previous"])
+        t1 = upgraded.create_token_for_user(u1, sid1)
+        u2, sid2, info2 = upgraded.authenticate_login("old_admin", "OldSchemaPass99!", "10.0.0.2")
+        self.assertTrue(info2["kicked_previous"])
+        self.assertEqual(upgraded.verify_token_status(t1)["code"], "session_kicked")
+        t2 = upgraded.create_token_for_user(u2, sid2)
+        self.assertTrue(upgraded.verify_token_status(t2)["valid"])
+
 
 if __name__ == "__main__":
     unittest.main()
