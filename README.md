@@ -1,6 +1,35 @@
 # Rust + Freqtrade 量化交易研究系统
 
-Rust 计算信号，Freqtrade 2026.11 负责连接交易所、管理仓位、执行回测和模拟撮合。最新版本为 **多币种波动率定仓海龟策略（P5）**，使用 `user_data/config.turtle-p5.json` 和 Gate 的 BTC、ETH、SOL USDT 永续合约；旧版蜡烛图海龟策略保留在 `user_data/config.candle-turtle.json`。
+Rust 计算信号，Freqtrade 2026.11 负责连接交易所、管理仓位、执行回测和模拟撮合。仓库目前提供两套主力多币种组合策略：
+
+- **多币种双层超级趋势短线波段策略（`RustShortSwing`，`short-swing-3.0`，5m / 15m / 30m）**：面向短线波段与 2021–2026 跨牛熊超高复利收益，默认配置 `user_data/config.short-swing.json`（V3 `30m` 5x 千倍主力档），另附 `user_data/config.short-swing-v3-6x.json`（V3 `30m` 6x 极限档）、`user_data/config.short-swing-balanced.json`（V2 `30m` 无加仓低回撤档）、`user_data/config.short-swing-5m.json`（V2 `5m` 全天候档）和 `user_data/config.short-swing-15m.json`（V2 `15m` 档）；
+- **多币种波动率定仓海龟策略（P5，`RustTurtlePortfolioP5`，4h）**：中长线趋势组合，使用 `user_data/config.turtle-p5.json`；旧版蜡烛图海龟策略保留在 `user_data/config.candle-turtle.json`。
+
+## 多币种双层超级趋势短线波段策略（5m / 15m / 30m，V3）
+
+`src/domain/short_swing.rs` 与 `src/adapters/ffi.rs`（`rust_quant_short_swing_signals`）实现了严格因果、零未来函数的 **双层超级趋势非对称短线波段引擎**，`user_data/strategies/RustShortSwing.py`（`short-swing-3.0`）将其接入 Gate 的 BTC、ETH、SOL USDT 逐仓永续合约：
+
+1. **双层超级趋势非对称结构**：慢速超级趋势（`slow_mult`）界定当前波段主潮并在反向突破时发出波段平仓退出信号；快速超级趋势（`fast_mult`）仅在主潮同向翻转时触发顺势波段入场，避免震荡追高；
+2. **因果 ATR 波动率扩张门控（V2 升级）**：短期/长期 Wilder ATR 比值过滤（`ATR(atr_period) / ATR(atr_long_period) >= min_vol_ratio`，如 `0.80–0.85`），自动跳过死水横盘期的假突破入场磨损，同时永不阻断已有持仓的退出信号；
+3. **浮盈金字塔加仓 + 加权均价保本止损锁（V3 升级）**：严格在已完成 `30m` 收盘边界评估（严禁盘中 5m 针刺追高），当持仓浮盈达到 `+4.0 × entry_atr` 且主潮未反转时，触发 1 次波动率等风险顺势加仓，并立即通过 `custom_stoploss(after_fill=True)` 将合并仓位止损上移至 **加权均价 + 0.2%（保本锁）**，同时保持 Gate 真实逐仓风险档位与 `0.60 / leverage` 强平前安全距离校验；
+4. **三币种独立并发 + 冷却保护**：BTC、ETH、SOL 各自独立占用 1 仓（上限 3 仓），平仓后冷却 2 根 K 线防止短线连击磨损；支持 `5m` / `15m` / `30m` 三种周期一键切换，策略入口强制仅允许回测与模拟（`dry_run`）。
+
+```powershell
+cargo build --release --locked --lib
+.\.venv\Scripts\python.exe scripts/import_gate_short_swing_history.py --download
+.\.venv\Scripts\python.exe scripts/run_short_swing_backtest.py --preset 30m_v3_5x --gate-metadata target/gate-candle-turtle-metadata.json
+.\.venv\Scripts\python.exe -m freqtrade trade -c user_data/config.short-swing.json
+```
+
+使用 1,000 USDT 起始钱包、Gate 官方历史 5m 成交与 2021–2026 真实资金费结算记录（2025-11 至 2026-11 叠加 Gate 官方 1h 标记价，其余区间使用 Gate 1h 成交价近似标记价；15m/30m 使用 `5m` 撮合细节；锁定 Gate 公开合约精度与逐仓风险档位），按 **2021–2024 开发期锁定参数 → 2025–2026 样本外验证 → 2021–2026 全段与 0.100% 压力费率审计**，原生 Freqtrade 完整审计结果保存在 `user_data/backtest_reports/short-swing-backtest/gate-20261208-v3/summary.json`（V2/V1 留档于 `gate-20261207-v2/`、`gate-20261207/`）：
+
+| 周期与配置（V3 / V2） | 2021–2024 开发期 (0.075%) | 2025–2026 样本外 (0.075%) | **2021–2026 全段 (0.075%)** | 2021–2026 压力费率 (0.100%) | 成交笔数 / 中位持仓 | 报告回撤（平仓） / 卡玛 | 2021–2026 逐年收益 (0.075%) |
+| --- | ---: | ---: | ---: | ---: | :---: | :---: | --- |
+| **V3 30m 5x 主力千倍档（默认）** (`config.short-swing.json`) | +24,351.71% | **+293.71%** | **+100,517.84%** (1,006,178 USDT) | **+47,081.55%** (471,815 USDT) | 1,254 笔 / **26.0h** | 65.79% (55.29%) / 3.36 | +1,031% / +97% / +474% / +91% / +157% / +60% |
+| **V3 30m 6x 极限千倍档** (`config.short-swing-v3-6x.json`) | +35,181.65% | **+217.52%** | **+108,017.73%** (1,081,177 USDT) | **+48,233.54%** (483,335 USDT) | 1,266 笔 / **25.2h** | 65.22% (55.68%) / **3.45** | +1,173% / +118% / +531% / +101% / +139% / +28% |
+| **V2 30m 无加仓低回撤档** (`config.short-swing-balanced.json`) | +3,021.30% | **+159.40%** | **+7,921.60%** (80,216 USDT) | **+5,358.62%** (54,586 USDT) | 1,040 笔 / 48.5h | **54.67% (47.84%)** / 2.00 | +284% / +17% / +246% / +100% / +88% / +36% |
+| **V2 5m 全天候档** (`config.short-swing-5m.json`) | +1,690.17% | **+147.58%** | **+4,060.71%** (41,607 USDT) | **+2,561.54%** (26,615 USDT) | 1,554 笔 / 42.6h | 61.01% (56.20%) / 1.43 | +148% / +142% / +118% / +36% / +11% / +110% |
+| **V2 15m 纯双层档** (`config.short-swing-15m.json`) | +2,824.89% | +20.04% | **+3,092.88%** (31,929 USDT) | **+2,014.07%** (21,141 USDT) | 1,395 笔 / 42.2h | 62.77% (54.73%) / 1.26 | +85% / +168% / +189% / +103% / +2% / +8% |
 
 ## 多币种波动率定仓海龟策略（P5）
 

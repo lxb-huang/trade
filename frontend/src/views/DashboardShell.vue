@@ -29,7 +29,13 @@
           @click="activeTab = item.key"
         >
           <el-icon :size="16"><component :is="item.icon" /></el-icon>
-          <span>{{ item.label }}</span>
+          <span class="flex-1 truncate">{{ item.label }}</span>
+          <span
+            v-if="item.badge"
+            class="px-1.5 py-0.5 rounded text-[10px] font-semibold num-mono bg-emerald-500/20 text-emerald-300 border border-emerald-500/30"
+          >
+            {{ item.badge }}
+          </span>
         </button>
 
         <div v-if="visibleNavItems.length === 0" class="px-3 py-4 text-xs text-slate-500 text-center">
@@ -148,6 +154,7 @@
         <SettingsView v-else-if="activeTab === 'settings'" />
         <LogsView v-else-if="activeTab === 'logs'" />
         <UsersView v-else-if="activeTab === 'users'" />
+        <ShortSwingView v-else-if="activeTab === 'short_swing'" />
       </div>
     </main>
 
@@ -174,7 +181,7 @@
 
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
-import { DataAnalysis, Document, Monitor, Setting, TrendCharts, UserFilled } from '@element-plus/icons-vue'
+import { DataAnalysis, Document, Lightning, Monitor, Setting, TrendCharts, UserFilled } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 import { api, formatNumber, formatSigned } from '../api/client'
 import { useDashboardStore } from '../stores/dashboard'
@@ -185,18 +192,20 @@ const BacktestView = defineAsyncComponent(() => import('./BacktestView.vue'))
 const SettingsView = defineAsyncComponent(() => import('./SettingsView.vue'))
 const LogsView = defineAsyncComponent(() => import('./LogsView.vue'))
 const UsersView = defineAsyncComponent(() => import('./UsersView.vue'))
+const ShortSwingView = defineAsyncComponent(() => import('./ShortSwingView.vue'))
 
 const store = useDashboardStore()
 const activeTab = ref('overview')
 const chartSymbol = ref('BTC')
 
-const allNavItems = [
+const allNavItems: { key: string; label: string; icon: any; permission: string; badge?: string }[] = [
   { key: 'overview', label: '实时总览大盘', icon: Monitor, permission: 'overview:view' },
   { key: 'charts', label: 'K 线与 330/60 通道', icon: TrendCharts, permission: 'charts:view' },
   { key: 'backtest', label: '成交与回测对比', icon: DataAnalysis, permission: 'backtest:view' },
   { key: 'settings', label: '引擎控制与配置', icon: Setting, permission: 'settings:view' },
   { key: 'logs', label: '实时运行日志', icon: Document, permission: 'logs:view' },
   { key: 'users', label: '用户与权限管理', icon: UserFilled, permission: 'users:view' },
+  { key: 'short_swing', label: '短线波段 V3 控制台', icon: Lightning, permission: 'overview:view', badge: 'V3' },
 ]
 
 const visibleNavItems = computed(() =>

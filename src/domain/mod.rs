@@ -5,6 +5,7 @@ mod indicators;
 pub mod market;
 pub mod research_execution;
 pub mod research_signals;
+pub mod short_swing;
 pub mod strategy;
 pub mod turtle;
 pub mod validation;
