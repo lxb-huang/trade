@@ -191,6 +191,41 @@ PERMISSION_MODULES: list[dict[str, Any]] = [
             },
         ],
     },
+    {
+        "module": "short_swing",
+        "label": "短线波段 V3 控制台",
+        "description": "5m/15m/30m 双层超级趋势多策略总览、K 线、2021–2026 审计重测、参数配置与模拟引擎启停",
+        "permissions": [
+            {
+                "code": "short_swing:view",
+                "label": "查看短线波段控制台",
+                "type": "module",
+                "description": "显示左侧【短线波段控制台 V3】菜单，查看模拟盘持仓、多周期 K 线、审计报表与运行日志",
+                "depends_on": None,
+            },
+            {
+                "code": "short_swing:backtest",
+                "label": "发起与删除短线回测",
+                "type": "action",
+                "description": "使用【发起短线在线回测】【重新回测】与【删除】按钮管理短线波段在线回测任务",
+                "depends_on": "short_swing:view",
+            },
+            {
+                "code": "short_swing:control",
+                "label": "启停短线模拟引擎",
+                "type": "action",
+                "description": "使用启动、安全重启、停止按钮控制 V3/V2 各档短线模拟盘进程",
+                "depends_on": "short_swing:view",
+            },
+            {
+                "code": "short_swing:config",
+                "label": "修改短线策略参数",
+                "type": "action",
+                "description": "编辑并保存 5 套短线波段预设参数（强制 dry_run=true 安全锁）",
+                "depends_on": "short_swing:view",
+            },
+        ],
+    },
 ]
 
 PERMISSION_META: dict[str, dict[str, Any]] = {
@@ -226,6 +261,10 @@ ROLE_PRESETS: dict[str, dict[str, Any]] = {
             "monitor:test_email",
             "audit:view",
             "logs:view",
+            "short_swing:view",
+            "short_swing:backtest",
+            "short_swing:control",
+            "short_swing:config",
         ],
     },
     "researcher": {
@@ -241,18 +280,21 @@ ROLE_PRESETS: dict[str, dict[str, Any]] = {
             "backtest:run",
             "backtest:delete",
             "logs:view",
+            "short_swing:view",
+            "short_swing:backtest",
         ],
     },
     "viewer": {
         "code": "viewer",
         "label": "只读观察员",
-        "description": "仅查看总览、K 线、回测对比与日志，隐藏所有写操作与控制按钮",
+        "description": "仅查看总览、K 线、回测对比、日志与短线波段只读视图，隐藏所有写操作与控制按钮",
         "is_superuser": False,
         "permissions": [
             "overview:view",
             "charts:view",
             "backtest:view",
             "logs:view",
+            "short_swing:view",
         ],
     },
     "custom": {

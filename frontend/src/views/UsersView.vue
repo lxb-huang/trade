@@ -513,7 +513,7 @@ const permissionModules = ref<PermissionModule[]>([])
 const rolePresets = ref<RolePreset[]>([])
 const allPermissions = ref<string[]>([])
 
-const totalPermissionCount = computed(() => allPermissions.value.length || 16)
+const totalPermissionCount = computed(() => allPermissions.value.length || 20)
 const selectableRoles = computed(() =>
   rolePresets.value.filter((r) => store.isSuperuser || !r.is_superuser),
 )
@@ -536,6 +536,7 @@ const MODULE_SHORT_LABELS: Record<string, string> = {
   settings: '配置',
   logs: '日志',
   users: '用户',
+  short_swing: '短线V3',
 }
 
 function summarizeModules(perms: string[]) {

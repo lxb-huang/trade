@@ -154,7 +154,7 @@
         <SettingsView v-else-if="activeTab === 'settings'" />
         <LogsView v-else-if="activeTab === 'logs'" />
         <UsersView v-else-if="activeTab === 'users'" />
-        <ShortSwingView v-else-if="activeTab === 'short_swing'" />
+        <ShortSwingView v-else-if="activeTab === 'short_swing' && store.hasPermission('short_swing:view')" />
       </div>
     </main>
 
@@ -205,7 +205,7 @@ const allNavItems: { key: string; label: string; icon: any; permission: string; 
   { key: 'settings', label: '引擎控制与配置', icon: Setting, permission: 'settings:view' },
   { key: 'logs', label: '实时运行日志', icon: Document, permission: 'logs:view' },
   { key: 'users', label: '用户与权限管理', icon: UserFilled, permission: 'users:view' },
-  { key: 'short_swing', label: '短线波段 V3 控制台', icon: Lightning, permission: 'overview:view', badge: 'V3' },
+  { key: 'short_swing', label: '短线波段控制台', icon: Lightning, permission: 'short_swing:view', badge: 'V3' },
 ]
 
 const visibleNavItems = computed(() =>
