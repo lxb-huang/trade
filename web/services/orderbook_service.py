@@ -75,7 +75,7 @@ async def close_orderbook_client() -> None:
         _sync_client = None
 
 
-def build_upstream_ws_url(symbol_or_contract: str, depth: int = 20, interval_ms: int = 80) -> str:
+def build_upstream_ws_url(symbol_or_contract: str, depth: int = 20, interval_ms: int = 5) -> str:
     base = resolve_engine_url()
     if base.startswith("https://"):
         ws_base = "wss://" + base[len("https://"):]
@@ -84,7 +84,7 @@ def build_upstream_ws_url(symbol_or_contract: str, depth: int = 20, interval_ms:
     else:
         ws_base = base
     contract = normalize_contract(symbol_or_contract)
-    qs = urlencode({"depth": max(1, min(depth, 50)), "interval_ms": max(20, min(interval_ms, 2000))})
+    qs = urlencode({"depth": max(1, min(depth, 50)), "interval_ms": max(0, min(interval_ms, 2000))})
     return f"{ws_base}/ws/orderbook/{contract}?{qs}"
 
 

@@ -35,7 +35,7 @@ from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
-from web.services import trade_service
+from web.services import process_service, trade_service
 
 try:
     import psutil
@@ -164,6 +164,23 @@ _db_initialized_urls: set[str] = set()
 _active_custom_bt_id: str | None = None
 _chart_cache: dict[tuple[str, str, int], tuple[float, pd.DataFrame, str]] = {}
 _CHART_CACHE_TTL = 5.0
+_pid_cache_lock = threading.Lock()
+_pid_cache_ts: float = 0.0
+_pid_cache_map: dict[str, list[int]] = {}
+_PID_CACHE_TTL = 4.0
+_k8s_deploy_cache: dict[str, tuple[float, bool]] = {}
+_K8S_DEPLOY_CACHE_TTL = 30.0
+_k8s_pods_cache_ts: float = 0.0
+_k8s_pods_cache: dict[str, list[str]] = {}
+_json_file_cache: dict[str, tuple[int, int, Any]] = {}
+_feather_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+_FEATHER_CACHE_TTL = 15.0
+
+# K3s 生产环境下 V3 主力/极限两套短线策略运行为独立 Deployment（与 p5-dashboard Pod 解耦，发布后台永不中断策略）
+K8S_SHORT_SWING_DEPLOYMENTS: dict[str, str] = {
+    "v3_5x": "ss-v3-5x-bot",
+    "v3_6x": "ss-v3-6x-bot",
+}
 
 
 def _resolve_python_exe() -> pathlib.Path:
@@ -349,6 +366,7 @@ def _ensure_short_swing_db_ready(db_url: str | None = None) -> tuple[Engine, boo
                         timeframe VARCHAR(16) NOT NULL,
                         leverage DOUBLE PRECISION NOT NULL,
                         dry_run BOOLEAN NOT NULL DEFAULT TRUE,
+                        desired_running BOOLEAN NOT NULL DEFAULT FALSE,
                         config_json {json_col} NOT NULL,
                         updated_by VARCHAR(64) NOT NULL DEFAULT 'system',
                         updated_at VARCHAR(64) NOT NULL
@@ -356,6 +374,20 @@ def _ensure_short_swing_db_ready(db_url: str | None = None) -> tuple[Engine, boo
                     """
                 )
             )
+            # 幂等补列：兼容从旧版升级的 PostgreSQL / SQLite 数据库
+            if pg:
+                conn.execute(
+                    text(
+                        "ALTER TABLE short_swing_configs "
+                        "ADD COLUMN IF NOT EXISTS desired_running BOOLEAN NOT NULL DEFAULT FALSE"
+                    )
+                )
+            else:
+                cols = {str(r[1]) for r in conn.execute(text("PRAGMA table_info(short_swing_configs)")).fetchall()}
+                if "desired_running" not in cols:
+                    conn.execute(
+                        text("ALTER TABLE short_swing_configs ADD COLUMN desired_running BOOLEAN NOT NULL DEFAULT FALSE")
+                    )
         try:
             _seed_audited_baselines_to_db(eng, pg)
             _seed_configs_to_db(eng, pg)
@@ -722,12 +754,233 @@ def update_short_swing_params(
 # ---------------------- 2. 独立模拟盘进程管理与日志读取 ----------------------
 
 
-def _find_preset_pids(preset_id: str) -> list[int]:
-    meta = _get_preset_meta(preset_id)
-    cfg_name = re.escape(meta["config_file"])
-    pattern = re.compile(rf"freqtrade.*trade.*{cfg_name}", re.IGNORECASE)
+def _load_json_cached(path: pathlib.Path) -> Any:
+    if not path.exists():
+        return None
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    key = str(path)
+    cached = _json_file_cache.get(key)
+    if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return cached[2]
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+        _json_file_cache[key] = (st.st_mtime_ns, st.st_size, parsed)
+        return parsed
+    except Exception:
+        return None
+
+
+def _invalidate_pid_cache() -> None:
+    global _pid_cache_ts, _k8s_pods_cache_ts
+    with _pid_cache_lock:
+        _pid_cache_ts = 0.0
+        _k8s_pods_cache_ts = 0.0
+
+
+def _set_desired_running(preset_id: str, desired: bool) -> None:
+    """持久化短线预设的期望运行状态（用于服务重启或 K3s 部署重建后自动恢复）。"""
+    _get_preset_meta(preset_id)
+    try:
+        eng, _ = _ensure_short_swing_db_ready()
+        with eng.begin() as conn:
+            res = conn.execute(
+                text("UPDATE short_swing_configs SET desired_running = :desired WHERE preset_id = :pid"),
+                {"desired": bool(desired), "pid": preset_id},
+            )
+            updated = res.rowcount
+        if updated == 0:
+            cpath = _config_path(preset_id)
+            if cpath.exists():
+                raw = json.loads(cpath.read_text(encoding="utf-8"))
+                _sync_single_config_to_db(preset_id, raw, updated_by="system_control")
+                with eng.begin() as conn:
+                    conn.execute(
+                        text("UPDATE short_swing_configs SET desired_running = :desired WHERE preset_id = :pid"),
+                        {"desired": bool(desired), "pid": preset_id},
+                    )
+    except Exception:
+        pass
+
+
+def _get_desired_running_map() -> dict[str, bool]:
+    try:
+        eng, _ = _ensure_short_swing_db_ready()
+        with eng.connect() as conn:
+            rows = conn.execute(text("SELECT preset_id, desired_running FROM short_swing_configs")).fetchall()
+            return {str(r[0]): bool(r[1]) for r in rows}
+    except Exception:
+        return {}
+
+
+def _list_desired_running_presets() -> list[str]:
+    dmap = _get_desired_running_map()
+    return [pid for pid in SHORT_SWING_PRESETS if dmap.get(pid, False)]
+
+
+def _k8s_deployment_exists(deploy_name: str, force: bool = False) -> bool:
+    if not process_service._is_k8s():
+        return False
+    now = time.monotonic()
+    with _pid_cache_lock:
+        cached = _k8s_deploy_cache.get(deploy_name)
+        if not force and cached and (now - cached[0]) < _K8S_DEPLOY_CACHE_TTL:
+            return cached[1]
+    try:
+        base, ns, headers, ca = process_service._k8s_context()
+        url = f"{base}/apis/apps/v1/namespaces/{ns}/deployments/{deploy_name}"
+        res = httpx.get(url, headers=headers, verify=ca, timeout=4.0)
+        if res.status_code == 200:
+            with _pid_cache_lock:
+                _k8s_deploy_cache[deploy_name] = (time.monotonic(), True)
+            return True
+        if res.status_code == 404:
+            with _pid_cache_lock:
+                _k8s_deploy_cache[deploy_name] = (time.monotonic(), False)
+            return False
+    except Exception:
+        pass
+    return False
+
+
+def _k8s_preset_deployment(preset_id: str, force: bool = False) -> str | None:
+    deploy = K8S_SHORT_SWING_DEPLOYMENTS.get(preset_id)
+    if not deploy:
+        return None
+    if _k8s_deployment_exists(deploy, force=force):
+        return deploy
+    return None
+
+
+def _k8s_list_all_ss_pods(force: bool = False) -> dict[str, list[str]]:
+    """单次 K8s API 查询获取所有短线独立 Deployment 的活跃 Pod（4 秒缓存）。"""
+    global _k8s_pods_cache_ts, _k8s_pods_cache
+    if not process_service._is_k8s():
+        return {}
+    now = time.monotonic()
+    with _pid_cache_lock:
+        if not force and _k8s_pods_cache and (now - _k8s_pods_cache_ts) < _PID_CACHE_TTL:
+            return {k: list(v) for k, v in _k8s_pods_cache.items()}
+
+    deploys = list(K8S_SHORT_SWING_DEPLOYMENTS.values())
+    found: dict[str, list[str]] = {d: [] for d in deploys}
+    bad_reasons = {
+        "ImagePullBackOff",
+        "ErrImagePull",
+        "CrashLoopBackOff",
+        "CreateContainerConfigError",
+        "InvalidImageName",
+    }
+    try:
+        base, ns, headers, ca = process_service._k8s_context()
+        url = f"{base}/api/v1/namespaces/{ns}/pods"
+        selector = f"app in ({','.join(deploys)})"
+        res = httpx.get(url, params={"labelSelector": selector}, headers=headers, verify=ca, timeout=5.0)
+        res.raise_for_status()
+        for item in res.json().get("items", []):
+            meta = item.get("metadata") or {}
+            if meta.get("deletionTimestamp"):
+                continue
+            app_lbl = (meta.get("labels") or {}).get("app")
+            if app_lbl not in found:
+                continue
+            status = item.get("status") or {}
+            phase = status.get("phase")
+            pod_name = meta.get("name") or app_lbl
+            if phase == "Running":
+                found[app_lbl].append(pod_name)
+            elif phase == "Pending":
+                conds = status.get("conditions") or []
+                scheduled = any(c.get("type") == "PodScheduled" and c.get("status") == "True" for c in conds)
+                statuses = (status.get("initContainerStatuses") or []) + (status.get("containerStatuses") or [])
+                has_err = any(
+                    ((cs.get("state") or {}).get("waiting") or {}).get("reason") in bad_reasons
+                    for cs in statuses
+                )
+                if scheduled and not has_err:
+                    found[app_lbl].append(pod_name)
+    except Exception:
+        pass
+
+    with _pid_cache_lock:
+        _k8s_pods_cache_ts = time.monotonic()
+        _k8s_pods_cache = found
+    return {k: list(v) for k, v in found.items()}
+
+
+def _k8s_patch_ss_deployment(deploy_name: str, action: str) -> dict[str, Any]:
+    base, ns, headers, ca = process_service._k8s_context()
+    url = f"{base}/apis/apps/v1/namespaces/{ns}/deployments/{deploy_name}"
+    if action == "stop":
+        patch_body: dict[str, Any] = {"spec": {"replicas": 0}}
+    elif action == "start":
+        patch_body = {"spec": {"replicas": 1}}
+    else:
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        patch_body = {
+            "spec": {
+                "replicas": 1,
+                "template": {"metadata": {"annotations": {"p5.quant/restartedAt": now_iso}}},
+            }
+        }
+    res = httpx.patch(
+        url,
+        json=patch_body,
+        headers={**headers, "Content-Type": "application/strategic-merge-patch+json"},
+        verify=ca,
+        timeout=10.0,
+    )
+    if res.status_code >= 300:
+        raise RuntimeError(f"K8s Deployment {deploy_name} {action} 失败: HTTP {res.status_code} {res.text[:200]}")
+    return {
+        "mode": "k8s",
+        "deployment": deploy_name,
+        "action": action,
+        "ok": True,
+        "status_code": res.status_code,
+    }
+
+
+def _kill_local_preset_pids(preset_id: str) -> list[int]:
+    stopped_pids: list[int] = []
+    pids = _find_preset_pids(preset_id, force=True)
+    for pid in pids:
+        try:
+            if os.name == "nt":
+                subprocess.run(
+                    ["taskkill", "/PID", str(pid), "/T", "/F"],
+                    capture_output=True,
+                    timeout=10,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            else:
+                os.kill(pid, signal.SIGTERM)
+            stopped_pids.append(pid)
+        except Exception:
+            pass
+    if stopped_pids:
+        time.sleep(1.0)
+        _invalidate_pid_cache()
+    return stopped_pids
+
+
+def _find_all_preset_pids(force: bool = False) -> dict[str, list[int]]:
+    """单次遍历系统进程一次性匹配全部 5 套短线预设 PID（4 秒内存缓存），避免多次扫描拖慢事件循环。"""
+    global _pid_cache_ts, _pid_cache_map
+    now = time.monotonic()
+    with _pid_cache_lock:
+        if not force and _pid_cache_map and (now - _pid_cache_ts) < _PID_CACHE_TTL:
+            return {k: list(v) for k, v in _pid_cache_map.items()}
+
+    patterns = {
+        pid: re.compile(rf"freqtrade.*trade.*{re.escape(meta['config_file'])}", re.IGNORECASE)
+        for pid, meta in SHORT_SWING_PRESETS.items()
+    }
+    found: dict[str, set[int]] = {pid: set() for pid in SHORT_SWING_PRESETS}
+    scanned = False
     if psutil is not None:
-        pids: set[int] = set()
         try:
             for proc in psutil.process_iter(["pid", "name", "cmdline"]):
                 info = proc.info
@@ -735,16 +988,21 @@ def _find_preset_pids(preset_id: str) -> list[int]:
                 if "python" not in name:
                     continue
                 cmdline = " ".join(info.get("cmdline") or [])
-                if cmdline and pattern.search(cmdline):
-                    pids.add(int(info["pid"]))
-            return sorted(pids)
+                if not cmdline or "freqtrade" not in cmdline.lower():
+                    continue
+                proc_pid = int(info["pid"])
+                for pid, pat in patterns.items():
+                    if pat.search(cmdline):
+                        found[pid].add(proc_pid)
+            scanned = True
         except Exception:
-            pass
-    if os.name == "nt":
+            scanned = False
+
+    if not scanned and os.name == "nt":
         cmd = (
-            f"Get-CimInstance Win32_Process | "
-            f"Where-Object {{ $_.CommandLine -match 'freqtrade.*trade.*{cfg_name}' -and $_.Name -match 'python' }} | "
-            f"Select-Object -ExpandProperty ProcessId"
+            "Get-CimInstance Win32_Process | "
+            "Where-Object { $_.CommandLine -match 'freqtrade.*trade.*config\\.short-swing' -and $_.Name -match 'python' } | "
+            "ForEach-Object { \"$($_.ProcessId)|$($_.CommandLine)\" }"
         )
         try:
             res = subprocess.run(
@@ -754,10 +1012,29 @@ def _find_preset_pids(preset_id: str) -> list[int]:
                 timeout=10,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
-            return sorted({int(line.strip()) for line in res.stdout.splitlines() if line.strip().isdigit()})
+            for line in res.stdout.splitlines():
+                if "|" not in line:
+                    continue
+                pid_str, cmdline = line.split("|", 1)
+                if not pid_str.strip().isdigit():
+                    continue
+                proc_pid = int(pid_str.strip())
+                for pid, pat in patterns.items():
+                    if pat.search(cmdline):
+                        found[pid].add(proc_pid)
         except Exception:
-            return []
-    return []
+            pass
+
+    result = {pid: sorted(s) for pid, s in found.items()}
+    with _pid_cache_lock:
+        _pid_cache_ts = time.monotonic()
+        _pid_cache_map = result
+    return {k: list(v) for k, v in result.items()}
+
+
+def _find_preset_pids(preset_id: str, force: bool = False) -> list[int]:
+    _get_preset_meta(preset_id)
+    return _find_all_preset_pids(force=force).get(preset_id, [])
 
 
 def _log_summary(log_file: pathlib.Path) -> dict[str, Any]:
@@ -775,14 +1052,29 @@ def _log_summary(log_file: pathlib.Path) -> dict[str, Any]:
     }
 
 
-def get_short_swing_service_status(preset_id: str) -> dict[str, Any]:
-    pids = _find_preset_pids(preset_id)
+def get_short_swing_service_status(preset_id: str, force: bool = False) -> dict[str, Any]:
+    _get_preset_meta(preset_id)
     log_file = _log_path(preset_id)
     summary = _log_summary(log_file)
+    deploy = _k8s_preset_deployment(preset_id, force=force)
+    if deploy:
+        pods = _k8s_list_all_ss_pods(force=force).get(deploy, [])
+        return {
+            "preset_id": preset_id,
+            "running": len(pods) > 0,
+            "pids": pods,
+            "mode": "k8s",
+            "deployment": deploy,
+            "log_file": str(log_file),
+            **summary,
+        }
+    pids = _find_preset_pids(preset_id, force=force)
     return {
         "preset_id": preset_id,
         "running": len(pids) > 0,
         "pids": pids,
+        "mode": "process",
+        "deployment": None,
         "log_file": str(log_file),
         **summary,
     }
@@ -794,35 +1086,41 @@ def control_short_swing_service(preset_id: str, action: str) -> dict[str, Any]:
     if action not in ("start", "stop", "restart"):
         raise ValueError(f"不支持的控制动作: {action}")
 
+    # start / restart：强制先校验 dry_run=true 再执行任何启停或写入状态
+    if action in ("start", "restart"):
+        cfg = read_short_swing_config(preset_id)
+        if not cfg["dry_run"]:
+            raise ValueError("安全锁拦截：短线波段后台仅允许 dry_run=true 模拟运行。")
+
+    # 持久化用户的期望运行状态（重建/部署后自动恢复）
+    _set_desired_running(preset_id, action != "stop")
+
+    # K3s 独立 Deployment 模式（ss-v3-5x-bot / ss-v3-6x-bot）：与 p5-dashboard Pod 彻底解耦
+    deploy = _k8s_preset_deployment(preset_id, force=True)
+    if deploy:
+        # 顺手清理可能遗留的旧版 Dashboard 子进程，杜绝重复持仓
+        stopped_legacy = _kill_local_preset_pids(preset_id)
+        patch_res = _k8s_patch_ss_deployment(deploy, action)
+        time.sleep(1.2 if action == "stop" else 1.5)
+        _invalidate_pid_cache()
+        return {
+            "action": action,
+            "mode": "k8s",
+            "deployment": deploy,
+            "k8s": patch_res,
+            "stopped_pids": stopped_legacy,
+            "status": get_short_swing_service_status(preset_id, force=True),
+        }
+
     stopped_pids: list[int] = []
     if action in ("stop", "restart"):
-        pids = _find_preset_pids(preset_id)
-        for pid in pids:
-            try:
-                if os.name == "nt":
-                    subprocess.run(
-                        ["taskkill", "/PID", str(pid), "/T", "/F"],
-                        capture_output=True,
-                        timeout=10,
-                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                    )
-                else:
-                    os.kill(pid, signal.SIGTERM)
-                stopped_pids.append(pid)
-            except Exception:
-                pass
-        if pids:
-            time.sleep(1.2)
+        stopped_pids = _kill_local_preset_pids(preset_id)
         if action == "stop":
-            return {"action": "stop", "stopped_pids": stopped_pids, "status": get_short_swing_service_status(preset_id)}
+            return {"action": "stop", "mode": "process", "stopped_pids": stopped_pids, "status": get_short_swing_service_status(preset_id, force=True)}
 
-    # start / restart：强制先校验 dry_run=true 再启动
-    cfg = read_short_swing_config(preset_id)
-    if not cfg["dry_run"]:
-        raise ValueError("安全锁拦截：短线波段后台仅允许 dry_run=true 模拟运行。")
-    existing = _find_preset_pids(preset_id)
+    existing = _find_preset_pids(preset_id, force=True)
     if existing:
-        return {"action": action, "already_running": True, "pids": existing, "status": get_short_swing_service_status(preset_id)}
+        return {"action": action, "mode": "process", "already_running": True, "pids": existing, "status": get_short_swing_service_status(preset_id, force=True)}
 
     log_file.parent.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, PYTHONUTF8="1")
@@ -863,12 +1161,31 @@ def control_short_swing_service(preset_id: str, action: str) -> dict[str, Any]:
             start_new_session=(os.name != "nt"),
         )
     time.sleep(1.5)
+    _invalidate_pid_cache()
     return {
         "action": action,
+        "mode": "process",
         "launched_pid": proc.pid,
         "stopped_pids": stopped_pids,
-        "status": get_short_swing_service_status(preset_id),
+        "status": get_short_swing_service_status(preset_id, force=True),
     }
+
+
+def restore_short_swing_desired_services() -> list[str]:
+    """后台启动时自动恢复用户上次已启动（desired_running=TRUE）但当前未运行的短线模拟盘引擎。"""
+    if os.environ.get("P5_DASHBOARD_SKIP_MARKET_LOOP") == "1":
+        return []
+    restored: list[str] = []
+    for pid in _list_desired_running_presets():
+        try:
+            status = get_short_swing_service_status(pid, force=True)
+            if status["running"]:
+                continue
+            control_short_swing_service(pid, "start")
+            restored.append(pid)
+        except Exception:
+            continue
+    return restored
 
 
 def read_short_swing_logs(
@@ -1181,13 +1498,8 @@ def _load_archived_preset_summary(preset_id: str) -> dict[str, Any] | None:
     meta = _get_preset_meta(preset_id)
     folder, key = meta["report_source"]
     path = _resolve_report_file(folder, "summary.json")
-    if not path.exists():
-        return None
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data.get(key)
-    except Exception:
-        return None
+    data = _load_json_cached(path)
+    return data.get(key) if isinstance(data, dict) else None
 
 
 def _fmt_rel_path(path: pathlib.Path | None) -> str:
@@ -1265,11 +1577,8 @@ def get_short_swing_storage_inventory() -> dict[str, Any]:
         exists, size_kb, updated = _file_meta(fpath)
         entry_count = 0
         if exists:
-            try:
-                parsed = json.loads(fpath.read_text(encoding="utf-8"))
-                entry_count = len(parsed) if isinstance(parsed, (list, dict)) else 0
-            except Exception:
-                entry_count = 0
+            parsed = _load_json_cached(fpath)
+            entry_count = len(parsed) if isinstance(parsed, (list, dict)) else 0
         audit_reports.append({
             "id": aid,
             "label": label,
@@ -1282,46 +1591,47 @@ def get_short_swing_storage_inventory() -> dict[str, Any]:
         })
 
     futures_dir = SHORT_SWING_DATADIR / "futures"
-    feather_files: list[dict[str, Any]] = []
-    pairs_found: set[str] = set()
-    tfs_found: set[str] = set()
-    total_bytes = 0
-    if futures_dir.exists():
-        for fpath in sorted(futures_dir.glob("*.feather")):
-            try:
-                st = fpath.stat()
-                total_bytes += st.st_size
-                mtime = datetime.datetime.fromtimestamp(st.st_mtime, tz=datetime.timezone.utc).isoformat()
-            except OSError:
-                continue
-            stem = fpath.stem  # e.g. BTC_USDT_USDT-30m-futures
-            parts = stem.split("-")
-            sym = parts[0].split("_")[0] if parts else stem
-            tf = parts[1] if len(parts) >= 2 else ""
-            kind = parts[2] if len(parts) >= 3 else "futures"
-            pairs_found.add(sym)
-            if tf:
-                tfs_found.add(tf)
-            feather_files.append({
-                "name": fpath.name,
-                "symbol": sym,
-                "timeframe": tf,
-                "kind": kind,
-                "size_mb": round(st.st_size / (1024.0 * 1024.0), 2),
-                "updated_at": mtime,
-            })
+    fcache_key = str(futures_dir)
+    now_m = time.monotonic()
+    fcached = _feather_cache.get(fcache_key)
+    if fcached and (now_m - fcached[0]) < _FEATHER_CACHE_TTL:
+        market_data = fcached[1]
+    else:
+        feather_files: list[dict[str, Any]] = []
+        pairs_found: set[str] = set()
+        tfs_found: set[str] = set()
+        total_bytes = 0
+        if futures_dir.exists():
+            for fpath in sorted(futures_dir.glob("*.feather")):
+                try:
+                    st = fpath.stat()
+                    total_bytes += st.st_size
+                    mtime = datetime.datetime.fromtimestamp(st.st_mtime, tz=datetime.timezone.utc).isoformat()
+                except OSError:
+                    continue
+                stem = fpath.stem  # e.g. BTC_USDT_USDT-30m-futures
+                parts = stem.split("-")
+                sym = parts[0].split("_")[0] if parts else stem
+                tf = parts[1] if len(parts) >= 2 else ""
+                kind = parts[2] if len(parts) >= 3 else "futures"
+                pairs_found.add(sym)
+                if tf:
+                    tfs_found.add(tf)
+                feather_files.append({
+                    "name": fpath.name,
+                    "symbol": sym,
+                    "timeframe": tf,
+                    "kind": kind,
+                    "size_mb": round(st.st_size / (1024.0 * 1024.0), 2),
+                    "updated_at": mtime,
+                })
 
-    core_ready = all(
-        (futures_dir / f"{sym}_USDT_USDT-{tf}-futures.feather").exists()
-        for sym in ("BTC", "ETH", "SOL")
-        for tf in ("5m", "15m", "30m", "1h")
-    )
-    return {
-        "storage_backend": "postgresql" if pg else "sqlite",
-        "database_name": db_name,
-        "dryrun_ledgers": dryrun_ledgers,
-        "audit_reports": audit_reports,
-        "market_data": {
+        core_ready = all(
+            (futures_dir / f"{sym}_USDT_USDT-{tf}-futures.feather").exists()
+            for sym in ("BTC", "ETH", "SOL")
+            for tf in ("5m", "15m", "30m", "1h")
+        )
+        market_data = {
             "rel_dir": _fmt_rel_path(futures_dir),
             "exists": futures_dir.exists(),
             "core_ready": core_ready,
@@ -1330,7 +1640,15 @@ def get_short_swing_storage_inventory() -> dict[str, Any]:
             "symbols": sorted(pairs_found),
             "timeframes": sorted(tfs_found, key=lambda x: TF_SECONDS.get(x, 3600)),
             "files": feather_files,
-        },
+        }
+        _feather_cache[fcache_key] = (now_m, market_data)
+
+    return {
+        "storage_backend": "postgresql" if pg else "sqlite",
+        "database_name": db_name,
+        "dryrun_ledgers": dryrun_ledgers,
+        "audit_reports": audit_reports,
+        "market_data": market_data,
     }
 
 

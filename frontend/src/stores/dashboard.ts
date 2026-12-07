@@ -225,7 +225,7 @@ export const useDashboardStore = defineStore('dashboard', () => {
           const mid = patch.mid ?? Math.round(((curBid + curAsk) / 2) * 10000) / 10000
           const candidate = nextLive ?? snap.live
           const outOfSpread = candidate <= 0 || candidate < curBid || candidate > curAsk
-          const tradeQuiet = nextLive === undefined && nowPerf - (lastTradePerf[snap.pair] || 0) >= 250
+          const tradeQuiet = nextLive === undefined && nowPerf - (lastTradePerf[snap.pair] || 0) >= 50
           if (outOfSpread || tradeQuiet) {
             nextLive = mid
           }
