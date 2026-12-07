@@ -23,7 +23,7 @@
               class="w-2 h-2 rounded-full"
               :class="overview?.service.running ? 'bg-emerald-400 animate-pulse' : 'bg-slate-500'"
             ></span>
-            {{ overview?.service.running ? `模拟引擎运行中 (PID ${overview.service.pids.join(',')})` : '模拟引擎未启动' }}
+            {{ overview?.service.running ? `模拟引擎运行中 (${overview.service.mode === 'k8s' ? 'K8s Pod ' : 'PID '}${overview.service.pids.join(',')})` : '模拟引擎未启动' }}
           </span>
           <el-button size="small" :loading="loadingOverview" @click="refreshActiveTab">刷新数据</el-button>
         </div>
@@ -987,8 +987,8 @@
                 </div>
               </div>
               <div class="rounded-lg bg-slate-900/70 border border-slate-800 p-2.5">
-                <div class="text-slate-400">进程 PID</div>
-                <div class="num-mono font-semibold text-slate-200 mt-0.5">
+                <div class="text-slate-400">{{ overview.service.mode === 'k8s' ? '独立 K8s Pod' : '进程 PID' }}</div>
+                <div class="num-mono font-semibold text-slate-200 mt-0.5 truncate" :title="overview.service.pids.join(', ')">
                   {{ overview.service.pids.length > 0 ? overview.service.pids.join(', ') : '--' }}
                 </div>
               </div>
@@ -1389,6 +1389,7 @@ let barRefreshTimer: number | null = null
 let klineResize: ResizeObserver | null = null
 
 const chartLivePrice = computed(() => {
+  if (activeSubTab.value !== 'charts') return 0
   const pair = chartData.value?.pair
   if (pair && store.overview) {
     const snap = store.overview.market.pairs.find((p) => p.pair === pair)

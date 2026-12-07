@@ -718,7 +718,9 @@ export interface ShortSwingConfigPayload {
 export interface ShortSwingServiceStatus {
   preset_id: string
   running: boolean
-  pids: number[]
+  pids: (number | string)[]
+  mode?: 'k8s' | 'process'
+  deployment?: string | null
   log_file: string
   latest_heartbeat: string | null
   error_count: number
@@ -858,7 +860,7 @@ export interface ShortSwingDryrunLedgerInfo {
   log_size_kb: number
   log_updated_at: string | null
   running: boolean
-  pids: number[]
+  pids: (number | string)[]
 }
 
 export interface ShortSwingAuditReportInfo {

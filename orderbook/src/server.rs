@@ -200,7 +200,7 @@ async fn ws_orderbook(
             .into_response();
     }
     let depth = query.depth.unwrap_or(20).clamp(1, state.levels.max(50));
-    let interval_ms = query.interval_ms.unwrap_or(60).clamp(20, 2000);
+    let interval_ms = query.interval_ms.unwrap_or(5).clamp(0, 2000);
     ws.on_upgrade(move |socket| handle_ws_stream(socket, state, contract, depth, interval_ms))
 }
 
@@ -215,6 +215,9 @@ async fn handle_ws_stream(
     let min_gap = Duration::from_millis(interval_ms);
     let mut last_push = Instant::now() - min_gap;
     let mut keepalive = tokio::time::interval(Duration::from_secs(2));
+    let mut dirty = false;
+    let flush_sleep = tokio::time::sleep(Duration::from_secs(86_400));
+    tokio::pin!(flush_sleep);
 
     let make_payload = |state: &EngineState| -> Option<String> {
         let t0 = Instant::now();
@@ -237,33 +240,56 @@ async fn handle_ws_stream(
 
     loop {
         tokio::select! {
+            biased;
+            _ = &mut flush_sleep, if dirty => {
+                dirty = false;
+                if let Some(payload) = make_payload(&state) {
+                    if socket.send(Message::Text(payload)).await.is_err() {
+                        return;
+                    }
+                    last_push = Instant::now();
+                }
+            }
             recv = rx.recv() => {
                 match recv {
                     Ok(updated_contract) if updated_contract == contract => {
-                        if last_push.elapsed() >= min_gap {
+                        let elapsed = last_push.elapsed();
+                        if min_gap.is_zero() || elapsed >= min_gap {
+                            dirty = false;
                             if let Some(payload) = make_payload(&state) {
                                 if socket.send(Message::Text(payload)).await.is_err() {
                                     return;
                                 }
                                 last_push = Instant::now();
                             }
+                        } else if !dirty {
+                            dirty = true;
+                            let remain = min_gap.saturating_sub(elapsed);
+                            flush_sleep.as_mut().reset(tokio::time::Instant::now() + remain);
                         }
                     }
                     Ok(_) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        if last_push.elapsed() >= min_gap {
+                        let elapsed = last_push.elapsed();
+                        if min_gap.is_zero() || elapsed >= min_gap {
+                            dirty = false;
                             if let Some(payload) = make_payload(&state) {
                                 if socket.send(Message::Text(payload)).await.is_err() {
                                     return;
                                 }
                                 last_push = Instant::now();
                             }
+                        } else if !dirty {
+                            dirty = true;
+                            let remain = min_gap.saturating_sub(elapsed);
+                            flush_sleep.as_mut().reset(tokio::time::Instant::now() + remain);
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                 }
             }
             _ = keepalive.tick() => {
+                dirty = false;
                 if let Some(payload) = make_payload(&state) {
                     if socket.send(Message::Text(payload)).await.is_err() {
                         return;

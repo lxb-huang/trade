@@ -203,6 +203,8 @@ const asksEl = ref<HTMLElement | null>(null)
 let ws: WebSocket | null = null
 let reconnectTimer: number | null = null
 let pollTimer: number | null = null
+let rafId: number | null = null
+let pendingBook: OrderBookSnapshot | null = null
 let scrolledAsksOnce = false
 
 const reversedAsks = computed(() => {
@@ -269,6 +271,11 @@ function cleanup() {
     window.clearInterval(pollTimer)
     pollTimer = null
   }
+  if (rafId !== null) {
+    window.cancelAnimationFrame(rafId)
+    rafId = null
+  }
+  pendingBook = null
   if (ws) {
     ws.onopen = null
     ws.onmessage = null
@@ -277,6 +284,22 @@ function cleanup() {
     ws.close()
     ws = null
   }
+}
+
+function scheduleBookFlush() {
+  if (rafId !== null) return
+  rafId = window.requestAnimationFrame(async () => {
+    rafId = null
+    if (!pendingBook) return
+    book.value = pendingBook
+    pendingBook = null
+    errorMsg.value = ''
+    if (!scrolledAsksOnce) {
+      scrolledAsksOnce = true
+      await nextTick()
+      if (asksEl.value) asksEl.value.scrollTop = asksEl.value.scrollHeight
+    }
+  })
 }
 
 async function fetchOnce() {
@@ -303,11 +326,11 @@ function connect() {
   fetchOnce()
 
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-  const url = `${proto}//${window.location.host}/ws/orderbook/${encodeURIComponent(props.symbol)}?depth=${depth.value}&interval_ms=80`
+  const url = `${proto}//${window.location.host}/ws/orderbook/${encodeURIComponent(props.symbol)}?depth=${depth.value}&interval_ms=5`
   const sock = new WebSocket(url)
   ws = sock
 
-  sock.onmessage = async (ev) => {
+  sock.onmessage = (ev) => {
     try {
       const data = JSON.parse(ev.data)
       if (data.type === 'session_kicked') {
@@ -319,13 +342,8 @@ function connect() {
         errorMsg.value = data.detail || '订单簿流异常'
         return
       }
-      book.value = data as OrderBookSnapshot
-      errorMsg.value = ''
-      if (!scrolledAsksOnce) {
-        scrolledAsksOnce = true
-        await nextTick()
-        if (asksEl.value) asksEl.value.scrollTop = asksEl.value.scrollHeight
-      }
+      pendingBook = data as OrderBookSnapshot
+      scheduleBookFlush()
     } catch {
       // ignore malformed frame
     }

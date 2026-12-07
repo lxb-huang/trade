@@ -184,6 +184,7 @@ jobs:
             echo "update_monitor=true" >> "$GITHUB_OUTPUT"
             echo "update_dashboard=true" >> "$GITHUB_OUTPUT"
             echo "update_orderbook=true" >> "$GITHUB_OUTPUT"
+            echo "update_ss_bots=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           PREV_TAG=$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' HEAD^ 2>/dev/null || true)
@@ -196,7 +197,7 @@ jobs:
           fi
           echo "Changed files:"
           echo "$CHANGED"
-          if echo "$CHANGED" | grep -qE '^(ALL|Dockerfile|src/|Cargo\.|user_data/strategies/|user_data/config\.turtle-p5\.json|deploy/k8s/04-p5-bot\.yaml|deploy/k8s/entrypoint\.sh)'; then
+          if echo "$CHANGED" | grep -qE '^(ALL|Dockerfile|src/|Cargo\.|user_data/strategies/RustTurtlePortfolioP5\.py|user_data/config\.turtle-p5\.json|deploy/k8s/04-p5-bot\.yaml|deploy/k8s/entrypoint\.sh)'; then
             echo "update_bot=true" >> "$GITHUB_OUTPUT"
           else
             echo "update_bot=false" >> "$GITHUB_OUTPUT"
@@ -215,6 +216,11 @@ jobs:
             echo "update_orderbook=true" >> "$GITHUB_OUTPUT"
           else
             echo "update_orderbook=false" >> "$GITHUB_OUTPUT"
+          fi
+          if echo "$CHANGED" | grep -qE '^(ALL|Dockerfile|src/|Cargo\.|user_data/strategies/RustShortSwing\.py|user_data/config\.short-swing|deploy/k8s/08-ss-v3-bots\.yaml|deploy/k8s/entrypoint\.sh)'; then
+            echo "update_ss_bots=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "update_ss_bots=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Configure SSH key
@@ -254,9 +260,10 @@ jobs:
           UPDATE_MONITOR: ${{ steps.diff.outputs.update_monitor }}
           UPDATE_DASHBOARD: ${{ steps.diff.outputs.update_dashboard }}
           UPDATE_ORDERBOOK: ${{ steps.diff.outputs.update_orderbook }}
+          UPDATE_SS_BOTS: ${{ steps.diff.outputs.update_ss_bots }}
         run: |
           ssh -i ~/.ssh/deploy_key -p "${DEPLOY_PORT}" -o StrictHostKeyChecking=no "${DEPLOY_USER}@${DEPLOY_HOST}" \
-            "IMAGE_TAG='${IMAGE_TAG}' GHCR_USER='${GHCR_USER}' GHCR_TOKEN='${GHCR_TOKEN}' UPDATE_BOT='${UPDATE_BOT}' UPDATE_MONITOR='${UPDATE_MONITOR}' UPDATE_DASHBOARD='${UPDATE_DASHBOARD}' UPDATE_ORDERBOOK='${UPDATE_ORDERBOOK}' bash -s" <<'EOF'
+            "IMAGE_TAG='${IMAGE_TAG}' GHCR_USER='${GHCR_USER}' GHCR_TOKEN='${GHCR_TOKEN}' UPDATE_BOT='${UPDATE_BOT}' UPDATE_MONITOR='${UPDATE_MONITOR}' UPDATE_DASHBOARD='${UPDATE_DASHBOARD}' UPDATE_ORDERBOOK='${UPDATE_ORDERBOOK}' UPDATE_SS_BOTS='${UPDATE_SS_BOTS}' bash -s" <<'EOF'
           set -euo pipefail
           NS="p5-quant"
 
@@ -297,6 +304,42 @@ jobs:
           apply_and_update "07-p5-orderbook.yaml" "p5-orderbook" "${UPDATE_ORDERBOOK}"
           apply_and_update "04-p5-bot.yaml" "p5-bot" "${UPDATE_BOT}"
           apply_and_update "05-p5-monitor.yaml" "p5-monitor" "${UPDATE_MONITOR}"
+
+          # 3b. 短线波段 V3 独立 Deployment（需先于 p5-dashboard 创建，首次 replicas=0，后续部署保留用户启停副本数）
+          deploy_ss_bots() {
+            local should_update="$1"
+            local need_apply="false"
+            local r_5x=""
+            local r_6x=""
+            if k3s kubectl -n "${NS}" get deployment ss-v3-5x-bot >/dev/null 2>&1; then
+              r_5x=$(k3s kubectl -n "${NS}" get deployment ss-v3-5x-bot -o jsonpath='{.spec.replicas}')
+            else
+              need_apply="true"
+            fi
+            if k3s kubectl -n "${NS}" get deployment ss-v3-6x-bot >/dev/null 2>&1; then
+              r_6x=$(k3s kubectl -n "${NS}" get deployment ss-v3-6x-bot -o jsonpath='{.spec.replicas}')
+            else
+              need_apply="true"
+            fi
+
+            if [ "${need_apply}" = "true" ] || [ "${should_update}" = "true" ]; then
+              echo "[k3s] Syncing Short Swing V3 Deployments -> ${IMAGE_TAG} (preserving replicas: 5x=${r_5x:-0}, 6x=${r_6x:-0})"
+              sed \
+                -e "s|ghcr.io/lxb-huang/trade:latest|${IMAGE_TAG}|g" \
+                -e "s|replicas: 0 # SS_V3_5X_REPLICAS|replicas: ${r_5x:-0}|g" \
+                -e "s|replicas: 0 # SS_V3_6X_REPLICAS|replicas: ${r_6x:-0}|g" \
+                "/opt/trade/k8s/08-ss-v3-bots.yaml" | k3s kubectl apply -f -
+              if [ "${r_5x:-0}" != "0" ]; then
+                k3s kubectl -n "${NS}" rollout status deployment/ss-v3-5x-bot --timeout=180s
+              fi
+              if [ "${r_6x:-0}" != "0" ]; then
+                k3s kubectl -n "${NS}" rollout status deployment/ss-v3-6x-bot --timeout=180s
+              fi
+            else
+              echo "[k3s] Short Swing V3 Deployments unchanged (replicas: 5x=${r_5x:-0}, 6x=${r_6x:-0}), keeping running without interruption."
+            fi
+          }
+          deploy_ss_bots "${UPDATE_SS_BOTS}"
           apply_and_update "06-p5-dashboard.yaml" "p5-dashboard" "${UPDATE_DASHBOARD}"
 
           # 4. 如宿主机有预先同步的后台密码文件且 PVC 中尚未迁移，自动注入（保留用户自改密码）

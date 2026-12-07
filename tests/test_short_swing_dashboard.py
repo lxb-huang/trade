@@ -503,6 +503,109 @@ class ShortSwingDashboardTest(unittest.TestCase):
         self.assertEqual(dry["seeded_configs"], 5)
         self.assertTrue((ROOT / "deploy" / "sql" / "add_short_swing_pg_comments.sql").exists())
 
+    def test_desired_running_persistence_k8s_control_and_orderbook_5ms_interval(self) -> None:
+        from unittest import mock
+        from web.services import orderbook_service
+
+        # 1. 验证订单簿 5ms 与 0ms（零节流）不再被截断到 20ms
+        u_default = orderbook_service.build_upstream_ws_url("BTC", depth=20)
+        self.assertIn("interval_ms=5", u_default)
+        u_zero = orderbook_service.build_upstream_ws_url("ETH", depth=20, interval_ms=0)
+        self.assertIn("interval_ms=0", u_zero)
+
+        # 2. 验证旧版无 desired_running 列的库能幂等自动补列
+        legacy_db = self.tmp_data_dir / "legacy_ss.sqlite"
+        con = sqlite3.connect(legacy_db)
+        con.execute(
+            """
+            CREATE TABLE short_swing_configs (
+                preset_id VARCHAR(32) PRIMARY KEY,
+                name VARCHAR(120) NOT NULL,
+                version VARCHAR(16) NOT NULL,
+                config_file VARCHAR(120) NOT NULL,
+                pg_schema VARCHAR(48) NOT NULL,
+                timeframe VARCHAR(16) NOT NULL,
+                leverage DOUBLE PRECISION NOT NULL,
+                dry_run BOOLEAN NOT NULL DEFAULT TRUE,
+                config_json TEXT NOT NULL,
+                updated_by VARCHAR(64) NOT NULL DEFAULT 'system',
+                updated_at VARCHAR(64) NOT NULL
+            )
+            """
+        )
+        con.commit()
+        con.close()
+        legacy_url = f"sqlite:///{legacy_db.as_posix()}"
+        short_swing_service._db_initialized_urls.discard(legacy_url)
+        eng, _ = short_swing_service._ensure_short_swing_db_ready(legacy_url)
+        try:
+            with eng.connect() as conn:
+                cols = {str(r[1]) for r in conn.execute(text("PRAGMA table_info(short_swing_configs)")).fetchall()}
+            self.assertIn("desired_running", cols)
+        finally:
+            eng.dispose()
+            short_swing_service.trade_service._sa_engines.pop(legacy_url, None)
+            short_swing_service._db_initialized_urls.discard(legacy_url)
+
+        # 3. 验证 desired_running 持久化与自动恢复（跳过已运行、仅拉起未运行档位）
+        short_swing_service._set_desired_running("v3_5x", True)
+        short_swing_service._set_desired_running("v3_6x", True)
+        short_swing_service._set_desired_running("v3_6x", False)
+        self.assertEqual(short_swing_service._list_desired_running_presets(), ["v3_5x"])
+
+        # P5_DASHBOARD_SKIP_MARKET_LOOP=1 时跳过自动恢复
+        self.assertEqual(short_swing_service.restore_short_swing_desired_services(), [])
+
+        started: list[tuple[str, str]] = []
+        with (
+            mock.patch.dict(os.environ, {"P5_DASHBOARD_SKIP_MARKET_LOOP": "0"}),
+            mock.patch.object(
+                short_swing_service,
+                "get_short_swing_service_status",
+                side_effect=lambda pid, force=False: {"preset_id": pid, "running": False, "pids": []},
+            ),
+            mock.patch.object(
+                short_swing_service,
+                "control_short_swing_service",
+                side_effect=lambda pid, action: started.append((pid, action)) or {"action": action},
+            ),
+        ):
+            restored = short_swing_service.restore_short_swing_desired_services()
+        self.assertEqual(restored, ["v3_5x"])
+        self.assertEqual(started, [("v3_5x", "start")])
+
+        # 4. 验证 K8s 独立 Deployment 模式下启停操作直接 Patch Deployment 而非本地子进程
+        with (
+            mock.patch.object(short_swing_service.process_service, "_is_k8s", return_value=True),
+            mock.patch.object(short_swing_service, "_k8s_deployment_exists", return_value=True),
+            mock.patch.object(short_swing_service, "_kill_local_preset_pids", return_value=[]),
+            mock.patch.object(
+                short_swing_service,
+                "_k8s_patch_ss_deployment",
+                return_value={"mode": "k8s", "deployment": "ss-v3-5x-bot", "action": "start", "ok": True, "status_code": 200},
+            ) as patch_mock,
+            mock.patch.object(
+                short_swing_service,
+                "_k8s_list_all_ss_pods",
+                return_value={"ss-v3-5x-bot": ["ss-v3-5x-bot-abc123"], "ss-v3-6x-bot": []},
+            ),
+            mock.patch.object(short_swing_service.time, "sleep", return_value=None),
+        ):
+            res = short_swing_service.control_short_swing_service("v3_5x", "start")
+        self.assertEqual(res["mode"], "k8s")
+        self.assertEqual(res["deployment"], "ss-v3-5x-bot")
+        self.assertTrue(res["status"]["running"])
+        self.assertEqual(res["status"]["pids"], ["ss-v3-5x-bot-abc123"])
+        patch_mock.assert_called_once_with("ss-v3-5x-bot", "start")
+        self.assertEqual(short_swing_service._list_desired_running_presets(), ["v3_5x"])
+
+        # 验证 K8s Manifest 文件存在且包含两个独立 V3 Deployment
+        manifest = (ROOT / "deploy" / "k8s" / "08-ss-v3-bots.yaml").read_text(encoding="utf-8")
+        self.assertIn("name: ss-v3-5x-bot", manifest)
+        self.assertIn("name: ss-v3-6x-bot", manifest)
+        self.assertIn("# SS_V3_5X_REPLICAS", manifest)
+        self.assertIn("# SS_V3_6X_REPLICAS", manifest)
+
 
 if __name__ == "__main__":
     unittest.main()

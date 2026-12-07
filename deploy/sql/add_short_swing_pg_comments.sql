@@ -62,6 +62,7 @@ COMMENT ON COLUMN public.short_swing_configs.pg_schema IS '对应的 PostgreSQL 
 COMMENT ON COLUMN public.short_swing_configs.timeframe IS '主 K 线周期（5m / 15m / 30m）';
 COMMENT ON COLUMN public.short_swing_configs.leverage IS '逐仓杠杆倍数';
 COMMENT ON COLUMN public.short_swing_configs.dry_run IS '安全锁：强制 TRUE（仅模拟盘）';
+COMMENT ON COLUMN public.short_swing_configs.desired_running IS '期望运行状态（TRUE=用户已手动启动，服务重建或部署后自动保持/恢复运行）';
 COMMENT ON COLUMN public.short_swing_configs.config_json IS '完整 Freqtrade 短线配置 JSONB';
 COMMENT ON COLUMN public.short_swing_configs.updated_by IS '最近修改人';
 COMMENT ON COLUMN public.short_swing_configs.updated_at IS '最近修改时间（ISO UTC）';

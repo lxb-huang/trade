@@ -178,7 +178,7 @@ class MarketCacheService:
                 cur_live <= 0
                 or cur_live < bid
                 or cur_live > ask
-                or (now_ts - self._last_trade_ts.get(pair, 0.0) >= 0.25)
+                or (now_ts - self._last_trade_ts.get(pair, 0.0) >= 0.05)
             ):
                 synced_px = round(mid, 4)
                 if synced_px != cur_live:

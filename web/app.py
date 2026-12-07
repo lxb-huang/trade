@@ -70,6 +70,7 @@ from web.services.short_swing_service import (
     get_short_swing_overview,
     read_short_swing_config,
     read_short_swing_logs,
+    restore_short_swing_desired_services,
     start_short_swing_backtest_run,
     update_short_swing_params,
 )
@@ -96,6 +97,7 @@ async def _slow_sync_loop() -> None:
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     slow_task: asyncio.Task | None = None
+    restore_task: asyncio.Task | None = None
     try:
         await asyncio.to_thread(auth_manager.ensure_initialized)
     except Exception:
@@ -107,15 +109,17 @@ async def lifespan(_: FastAPI):
             pass
         market_service.start()
         slow_task = asyncio.create_task(_slow_sync_loop())
+        restore_task = asyncio.create_task(asyncio.to_thread(restore_short_swing_desired_services))
     try:
         yield
     finally:
-        if slow_task and not slow_task.done():
-            slow_task.cancel()
-            try:
-                await slow_task
-            except asyncio.CancelledError:
-                pass
+        for t in (restore_task, slow_task):
+            if t and not t.done():
+                t.cancel()
+                try:
+                    await t
+                except asyncio.CancelledError:
+                    pass
         await market_service.stop()
         await close_orderbook_client()
 
@@ -1032,7 +1036,7 @@ async def ws_live(websocket: WebSocket):
     last_full_sync = 0.0
     last_tick_push = 0.0
     last_auth_check = 0.0
-    min_tick_interval = 0.033  # 东京极速中继流 ~30fps（33ms），无 VPN 访问 ilxb.cn 同样丝滑实时
+    min_tick_interval = 0.005  # 极速中继流 ≤5ms（200Hz 上限），收到 Gate 价格变动 5ms 内必达前端
     try:
         # 建连瞬间立即下发完整快照（缓存已热时 <1ms）
         payload = (
@@ -1177,9 +1181,9 @@ async def ws_orderbook_proxy(websocket: WebSocket, symbol: str):
     except ValueError:
         depth = 20
     try:
-        interval_ms = int(websocket.query_params.get("interval_ms", "80"))
+        interval_ms = int(websocket.query_params.get("interval_ms", "5"))
     except ValueError:
-        interval_ms = 80
+        interval_ms = 5
 
     upstream_url = build_upstream_ws_url(symbol, depth=depth, interval_ms=interval_ms)
 

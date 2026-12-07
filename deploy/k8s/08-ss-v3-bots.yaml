@@ -1,0 +1,153 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ss-v3-5x-bot
+  namespace: p5-quant
+  labels:
+    app: ss-v3-5x-bot
+spec:
+  replicas: 0 # SS_V3_5X_REPLICAS
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: ss-v3-5x-bot
+  template:
+    metadata:
+      labels:
+        app: ss-v3-5x-bot
+    spec:
+      imagePullSecrets:
+        - name: ghcr-cred
+      initContainers:
+        - name: wait-for-postgres
+          image: postgres:16-alpine
+          imagePullPolicy: IfNotPresent
+          command:
+            - sh
+            - -c
+            - until pg_isready -h postgres -p 5432 -U "$POSTGRES_USER" -d "$POSTGRES_DB"; do echo "Waiting for PostgreSQL..."; sleep 2; done
+          env:
+            - name: POSTGRES_USER
+              valueFrom:
+                secretKeyRef:
+                  name: p5-postgres-secret
+                  key: POSTGRES_USER
+            - name: POSTGRES_DB
+              valueFrom:
+                secretKeyRef:
+                  name: p5-postgres-secret
+                  key: POSTGRES_DB
+      containers:
+        - name: ss-v3-5x-bot
+          image: ghcr.io/lxb-huang/trade:latest
+          imagePullPolicy: IfNotPresent
+          args:
+            - sh
+            - -c
+            - |
+              set -e
+              DB_URL=$(python -c "from web.services.short_swing_service import resolve_main_db_url, _ensure_short_swing_db_ready, build_preset_pg_url; u=resolve_main_db_url(); _ensure_short_swing_db_ready(u); print(build_preset_pg_url(u, 'ss_v3_5x'))")
+              test -n "${DB_URL}"
+              exec python -m freqtrade trade -c /app/shared/config.short-swing.json --db-url "${DB_URL}" --logfile /app/shared/logs/short-swing-v3-5x.log
+          env:
+            - name: P5_DATA_DIR
+              value: /app/shared
+            - name: ORDERBOOK_ENGINE_URL
+              value: "http://p5-orderbook:9100"
+            - name: P5_DB_URL
+              valueFrom:
+                secretKeyRef:
+                  name: p5-postgres-secret
+                  key: P5_DB_URL
+          volumeMounts:
+            - name: shared-data
+              mountPath: /app/shared
+          resources:
+            requests:
+              cpu: 100m
+              memory: 384Mi
+            limits:
+              cpu: 1000m
+              memory: 1536Mi
+      volumes:
+        - name: shared-data
+          persistentVolumeClaim:
+            claimName: p5-shared-data
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ss-v3-6x-bot
+  namespace: p5-quant
+  labels:
+    app: ss-v3-6x-bot
+spec:
+  replicas: 0 # SS_V3_6X_REPLICAS
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: ss-v3-6x-bot
+  template:
+    metadata:
+      labels:
+        app: ss-v3-6x-bot
+    spec:
+      imagePullSecrets:
+        - name: ghcr-cred
+      initContainers:
+        - name: wait-for-postgres
+          image: postgres:16-alpine
+          imagePullPolicy: IfNotPresent
+          command:
+            - sh
+            - -c
+            - until pg_isready -h postgres -p 5432 -U "$POSTGRES_USER" -d "$POSTGRES_DB"; do echo "Waiting for PostgreSQL..."; sleep 2; done
+          env:
+            - name: POSTGRES_USER
+              valueFrom:
+                secretKeyRef:
+                  name: p5-postgres-secret
+                  key: POSTGRES_USER
+            - name: POSTGRES_DB
+              valueFrom:
+                secretKeyRef:
+                  name: p5-postgres-secret
+                  key: POSTGRES_DB
+      containers:
+        - name: ss-v3-6x-bot
+          image: ghcr.io/lxb-huang/trade:latest
+          imagePullPolicy: IfNotPresent
+          args:
+            - sh
+            - -c
+            - |
+              set -e
+              DB_URL=$(python -c "from web.services.short_swing_service import resolve_main_db_url, _ensure_short_swing_db_ready, build_preset_pg_url; u=resolve_main_db_url(); _ensure_short_swing_db_ready(u); print(build_preset_pg_url(u, 'ss_v3_6x'))")
+              test -n "${DB_URL}"
+              exec python -m freqtrade trade -c /app/shared/config.short-swing-v3-6x.json --db-url "${DB_URL}" --logfile /app/shared/logs/short-swing-v3-6x.log
+          env:
+            - name: P5_DATA_DIR
+              value: /app/shared
+            - name: ORDERBOOK_ENGINE_URL
+              value: "http://p5-orderbook:9100"
+            - name: P5_DB_URL
+              valueFrom:
+                secretKeyRef:
+                  name: p5-postgres-secret
+                  key: P5_DB_URL
+          volumeMounts:
+            - name: shared-data
+              mountPath: /app/shared
+          resources:
+            requests:
+              cpu: 100m
+              memory: 384Mi
+            limits:
+              cpu: 1000m
+              memory: 1536Mi
+      volumes:
+        - name: shared-data
+          persistentVolumeClaim:
+            claimName: p5-shared-data
