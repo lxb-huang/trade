@@ -109,17 +109,54 @@ class ShortSwingDashboardTest(unittest.TestCase):
         self.assertEqual(self.client.get("/api/short-swing/overview?preset=v3_5x").status_code, 401)
         self.assertEqual(self.client.get("/api/short-swing/backtests").status_code, 401)
 
-        # 管理员创建一个只读 viewer 账号并验证写接口返回 403
+        # 管理员验证权限目录已包含独立的 short_swing 模块与 4 项细粒度权限
         self._login()
+        cat = self.client.get("/api/permissions")
+        self.assertEqual(cat.status_code, 200)
+        ss_mod = next((m for m in cat.json()["modules"] if m["module"] == "short_swing"), None)
+        self.assertIsNotNone(ss_mod)
+        ss_codes = {p["code"] for p in ss_mod["permissions"]}
+        self.assertEqual(
+            ss_codes,
+            {"short_swing:view", "short_swing:backtest", "short_swing:control", "short_swing:config"},
+        )
+
+        # 1. 仅有 P5 权限（不含 short_swing:view）的账号访问短线波段全部接口必须返回 403
+        p5_only = self.client.post(
+            "/api/users",
+            json={
+                "username": "p5only",
+                "password": "P5OnlyPass123!",
+                "display_name": "仅P5观察员",
+                "role": "custom",
+                "is_superuser": False,
+                "permissions": ["overview:view", "charts:view", "backtest:view", "logs:view"],
+                "is_active": True,
+                "notes": "",
+            },
+        )
+        self.assertEqual(p5_only.status_code, 200)
+        p5_client = TestClient(web_app.app)
+        self.assertEqual(
+            p5_client.post("/api/auth/login", json={"username": "p5only", "password": "P5OnlyPass123!"}).status_code,
+            200,
+        )
+        self.assertEqual(p5_client.get("/api/short-swing/overview?preset=v3_5x").status_code, 403)
+        self.assertEqual(p5_client.get("/api/short-swing/chart/BTC?preset=v3_5x").status_code, 403)
+        self.assertEqual(p5_client.get("/api/short-swing/backtests").status_code, 403)
+        self.assertEqual(p5_client.get("/api/short-swing/config/v3_5x").status_code, 403)
+        self.assertEqual(p5_client.get("/api/short-swing/logs/v3_5x").status_code, 403)
+
+        # 2. 授予 short_swing:view 的只读账号可查看全部短线读接口，但写/控/重测接口均返回 403
         created = self.client.post(
             "/api/users",
             json={
                 "username": "viewer1",
                 "password": "ViewerPass123!",
-                "display_name": "观察员",
-                "role": "viewer",
+                "display_name": "短线只读观察员",
+                "role": "custom",
                 "is_superuser": False,
-                "permissions": ["overview:view", "charts:view", "backtest:view", "logs:view"],
+                "permissions": ["short_swing:view"],
                 "is_active": True,
                 "notes": "",
             },
@@ -131,9 +168,18 @@ class ShortSwingDashboardTest(unittest.TestCase):
         self.assertEqual(login_v.status_code, 200)
 
         self.assertEqual(viewer_client.get("/api/short-swing/overview?preset=v3_5x").status_code, 200)
+        self.assertEqual(viewer_client.get("/api/short-swing/chart/BTC?preset=v3_5x").status_code, 200)
         self.assertEqual(viewer_client.get("/api/short-swing/backtests").status_code, 200)
+        self.assertEqual(viewer_client.get("/api/short-swing/config/v3_5x").status_code, 200)
         self.assertEqual(viewer_client.get("/api/short-swing/logs/v3_5x").status_code, 200)
         self.assertEqual(viewer_client.post("/api/short-swing/services/v3_5x/start").status_code, 403)
+        self.assertEqual(
+            viewer_client.post(
+                "/api/short-swing/backtests/runs",
+                json={"name": "forbidden", "base_preset": "v3_5x", "timeframe": "30m", "start_date": "20250101", "end_date": "20261207"},
+            ).status_code,
+            403,
+        )
         self.assertEqual(
             viewer_client.put(
                 "/api/short-swing/config/v3_5x",
@@ -166,6 +212,24 @@ class ShortSwingDashboardTest(unittest.TestCase):
             ).status_code,
             403,
         )
+
+        # 3. 授予子权限 short_swing:control 自动补齐父依赖 short_swing:view
+        auto_dep = self.client.post(
+            "/api/users",
+            json={
+                "username": "ssop1",
+                "password": "SsOpPass123!",
+                "display_name": "短线操作员",
+                "role": "custom",
+                "is_superuser": False,
+                "permissions": ["short_swing:control"],
+                "is_active": True,
+                "notes": "",
+            },
+        )
+        self.assertEqual(auto_dep.status_code, 200)
+        self.assertIn("short_swing:view", auto_dep.json()["permissions"])
+        self.assertIn("short_swing:control", auto_dep.json()["permissions"])
 
     def test_overview_backtests_and_multitimeframe_chart(self) -> None:
         self._login()

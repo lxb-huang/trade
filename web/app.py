@@ -591,7 +591,11 @@ async def api_chart(symbol: str, _: dict = Depends(require_permission("charts:vi
 
 @app.get("/api/orderbooks/health")
 async def api_orderbooks_health(user: dict = Depends(require_auth_user)):
-    if not (user_has_permission(user, "overview:view") or user_has_permission(user, "charts:view")):
+    if not (
+        user_has_permission(user, "overview:view")
+        or user_has_permission(user, "charts:view")
+        or user_has_permission(user, "short_swing:view")
+    ):
         raise HTTPException(status_code=403, detail="缺少盘口查看权限")
     return await fetch_orderbook_health()
 
@@ -602,7 +606,11 @@ async def api_orderbook(
     depth: int = Query(default=20, ge=1, le=50),
     user: dict = Depends(require_auth_user),
 ):
-    if not (user_has_permission(user, "overview:view") or user_has_permission(user, "charts:view")):
+    if not (
+        user_has_permission(user, "overview:view")
+        or user_has_permission(user, "charts:view")
+        or user_has_permission(user, "short_swing:view")
+    ):
         raise HTTPException(status_code=403, detail="缺少盘口查看权限")
     try:
         return await fetch_orderbook_snapshot(symbol, depth=depth)
@@ -617,7 +625,11 @@ async def api_orderbook_slippage(
     notional: float = Query(default=5000.0, ge=10.0, le=50_000_000.0),
     user: dict = Depends(require_auth_user),
 ):
-    if not (user_has_permission(user, "overview:view") or user_has_permission(user, "charts:view")):
+    if not (
+        user_has_permission(user, "overview:view")
+        or user_has_permission(user, "charts:view")
+        or user_has_permission(user, "short_swing:view")
+    ):
         raise HTTPException(status_code=403, detail="缺少盘口查看权限")
     try:
         return await fetch_slippage_estimate(symbol, side=side, notional=notional)
@@ -768,7 +780,7 @@ async def api_test_email(
 @app.get("/api/short-swing/overview")
 async def api_short_swing_overview(
     preset: str = Query(default="v3_5x"),
-    _: dict = Depends(require_permission("overview:view")),
+    _: dict = Depends(require_permission("short_swing:view")),
 ):
     market = market_service.get_snapshots()
     try:
@@ -783,10 +795,8 @@ async def api_short_swing_chart(
     preset: str = Query(default="v3_5x"),
     timeframe: str | None = Query(default=None),
     limit: int = Query(default=260, ge=60, le=600),
-    user: dict = Depends(require_auth_user),
+    _: dict = Depends(require_permission("short_swing:view")),
 ):
-    if not (user_has_permission(user, "overview:view") or user_has_permission(user, "charts:view")):
-        raise HTTPException(status_code=403, detail="缺少图表查看权限")
     market = market_service.get_snapshots()
     try:
         return await asyncio.to_thread(get_short_swing_chart, preset, symbol, timeframe, limit, market["by_pair"])
@@ -797,9 +807,7 @@ async def api_short_swing_chart(
 
 
 @app.get("/api/short-swing/backtests")
-async def api_short_swing_backtests(user: dict = Depends(require_auth_user)):
-    if not (user_has_permission(user, "overview:view") or user_has_permission(user, "backtest:view")):
-        raise HTTPException(status_code=403, detail="缺少回测查看权限")
+async def api_short_swing_backtests(_: dict = Depends(require_permission("short_swing:view"))):
     return await asyncio.to_thread(get_short_swing_backtests)
 
 
@@ -807,7 +815,7 @@ async def api_short_swing_backtests(user: dict = Depends(require_auth_user)):
 async def api_create_short_swing_backtest(
     payload: ShortSwingBacktestRunRequest,
     request: Request,
-    user: dict = Depends(require_permission("backtest:run")),
+    user: dict = Depends(require_permission("short_swing:backtest")),
 ):
     try:
         run = await asyncio.to_thread(start_short_swing_backtest_run, payload, user["username"])
@@ -828,7 +836,7 @@ async def api_create_short_swing_backtest(
 async def api_delete_short_swing_backtest(
     run_id: str,
     request: Request,
-    user: dict = Depends(require_permission("backtest:delete")),
+    user: dict = Depends(require_permission("short_swing:backtest")),
 ):
     try:
         res = await asyncio.to_thread(delete_short_swing_backtest_run, run_id)
@@ -843,10 +851,8 @@ async def api_delete_short_swing_backtest(
 @app.get("/api/short-swing/config/{preset}")
 async def api_get_short_swing_config(
     preset: str,
-    user: dict = Depends(require_auth_user),
+    _: dict = Depends(require_permission("short_swing:view")),
 ):
-    if not (user_has_permission(user, "overview:view") or user_has_permission(user, "settings:view")):
-        raise HTTPException(status_code=403, detail="缺少配置查看权限")
     try:
         return await asyncio.to_thread(read_short_swing_config, preset)
     except ValueError as exc:
@@ -858,7 +864,7 @@ async def api_update_short_swing_config(
     preset: str,
     payload: ShortSwingParamsUpdate,
     request: Request,
-    user: dict = Depends(require_permission("config:edit")),
+    user: dict = Depends(require_permission("short_swing:config")),
 ):
     try:
         updated = await asyncio.to_thread(update_short_swing_params, preset, payload, user["username"])
@@ -878,7 +884,7 @@ async def api_control_short_swing_service(
     preset: str,
     action: Literal["start", "stop", "restart"],
     request: Request,
-    user: dict = Depends(require_permission("service:control")),
+    user: dict = Depends(require_permission("short_swing:control")),
 ):
     try:
         res = await asyncio.to_thread(control_short_swing_service, preset, action)
@@ -900,10 +906,8 @@ async def api_short_swing_logs(
     hide_heartbeat: bool = Query(default=True),
     level: Literal["ALL", "TRADE", "WARNING", "ERROR"] = Query(default="ALL"),
     keyword: str = Query(default=""),
-    user: dict = Depends(require_auth_user),
+    _: dict = Depends(require_permission("short_swing:view")),
 ):
-    if not (user_has_permission(user, "overview:view") or user_has_permission(user, "logs:view")):
-        raise HTTPException(status_code=403, detail="缺少日志查看权限")
     try:
         return await asyncio.to_thread(read_short_swing_logs, preset, limit, hide_heartbeat, level, keyword)
     except ValueError as exc:
@@ -1158,7 +1162,11 @@ async def ws_orderbook_proxy(websocket: WebSocket, symbol: str):
         return
     user = auth_res["user"]
     session_id = str(auth_res.get("session_id") or "")
-    if not (user_has_permission(user, "overview:view") or user_has_permission(user, "charts:view")):
+    if not (
+        user_has_permission(user, "overview:view")
+        or user_has_permission(user, "charts:view")
+        or user_has_permission(user, "short_swing:view")
+    ):
         await websocket.close(code=WS_CLOSE_FORBIDDEN)
         return
     await websocket.accept()

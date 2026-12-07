@@ -1363,10 +1363,10 @@ const subTabs: { key: 'overview' | 'charts' | 'backtest' | 'control'; label: str
   { key: 'control', label: '引擎启停、配置与日志' },
 ]
 
-const canControlService = computed(() => store.hasPermission('service:control'))
-const canEditConfig = computed(() => store.hasPermission('config:edit'))
-const canRunBacktest = computed(() => store.hasPermission('backtest:run'))
-const canDeleteBacktest = computed(() => store.hasPermission('backtest:delete'))
+const canControlService = computed(() => store.hasPermission('short_swing:control'))
+const canEditConfig = computed(() => store.hasPermission('short_swing:config'))
+const canRunBacktest = computed(() => store.hasPermission('short_swing:backtest'))
+const canDeleteBacktest = computed(() => store.hasPermission('short_swing:backtest'))
 
 const overview = ref<ShortSwingOverviewPayload | null>(null)
 const loadingOverview = ref(false)
