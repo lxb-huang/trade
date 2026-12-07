@@ -2,6 +2,7 @@ use crate::domain::{
     candle_turtle::{candle_turtle_signals, CandleTurtleSignal, ConfirmationMode},
     futures_strategy::{futures_signal_at, FuturesSignal},
     market::{Candle, InvalidOhlcv},
+    short_swing::{short_swing_signals, ShortSwingConfig, ShortSwingSignal},
     strategy::{trend_signal_at, TradeSignal},
     turtle::{turtle_signals, TurtlePeriods, TurtleSignal},
 };
@@ -45,6 +46,14 @@ pub fn evaluate_candle_turtle_signals(
         periods,
         mode,
     ))
+}
+
+/// 校验整批 K 线后，计算双层超级趋势短线波段进出场、Wilder ATR 及快速止损带。
+pub fn evaluate_short_swing_signals(
+    input: impl IntoIterator<Item = Result<Candle, InvalidOhlcv>>,
+    config: ShortSwingConfig,
+) -> Result<Vec<ShortSwingSignal>, InvalidCandle> {
+    Ok(short_swing_signals(&checked_candles(input)?, config))
 }
 
 fn evaluate_batch<Signal>(

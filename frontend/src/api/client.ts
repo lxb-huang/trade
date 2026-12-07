@@ -602,6 +602,426 @@ export const api = {
       },
     ),
   sendTestEmail: () => request<{ ok: boolean; output: string[] }>('/api/monitor/test-email', { method: 'POST' }),
+  // --- 短线波段 V3 多策略独立控制台接口 ---
+  shortSwingOverview: (preset: string) =>
+    request<ShortSwingOverviewPayload>(`/api/short-swing/overview?preset=${encodeURIComponent(preset)}`),
+  shortSwingChart: (symbol: string, preset: string, timeframe?: string, limit = 260) => {
+    const q = new URLSearchParams({ preset, limit: String(limit) })
+    if (timeframe) q.set('timeframe', timeframe)
+    return request<ShortSwingChartPayload>(`/api/short-swing/chart/${encodeURIComponent(symbol)}?${q.toString()}`)
+  },
+  shortSwingBacktests: () => request<ShortSwingBacktestsPayload>('/api/short-swing/backtests'),
+  createShortSwingBacktest: (payload: ShortSwingBacktestRunPayload) =>
+    request<ShortSwingCustomRun>('/api/short-swing/backtests/runs', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteShortSwingBacktest: (runId: string) =>
+    request<{ ok: boolean; deleted_id: string }>(`/api/short-swing/backtests/runs/${encodeURIComponent(runId)}`, {
+      method: 'DELETE',
+    }),
+  updateShortSwingConfig: (preset: string, payload: ShortSwingParamsPayload) =>
+    request<{ ok: boolean; config: ShortSwingConfigPayload; note: string }>(
+      `/api/short-swing/config/${encodeURIComponent(preset)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      },
+    ),
+  controlShortSwingService: (preset: string, action: 'start' | 'stop' | 'restart') =>
+    request<{ ok: boolean; action: string; status: ShortSwingServiceStatus }>(
+      `/api/short-swing/services/${encodeURIComponent(preset)}/${action}`,
+      { method: 'POST' },
+    ),
+  shortSwingLogs: (
+    preset: string,
+    params: { limit: number; hide_heartbeat: boolean; level: string; keyword: string },
+  ) => {
+    const q = new URLSearchParams({
+      limit: String(params.limit),
+      hide_heartbeat: String(params.hide_heartbeat),
+      level: params.level,
+      keyword: params.keyword,
+    })
+    return request<{ preset_id: string; log_file: string; total: number; lines: string[] }>(
+      `/api/short-swing/logs/${encodeURIComponent(preset)}?${q.toString()}`,
+    )
+  },
+}
+
+export interface ShortSwingPresetSummary {
+  id: string
+  name: string
+  short_name: string
+  version: string
+  badge: string
+  description: string
+  timeframe: string
+  leverage: number
+  pyramid_enabled: boolean
+  running: boolean
+  open_count: number
+  audited_full_return_pct: number | null
+  audited_full_final_usdt: number | null
+  audited_oos_return_pct: number | null
+  audited_stress_return_pct: number | null
+  audited_calmar: number | null
+  audited_closed_dd_pct: number | null
+}
+
+export interface ShortSwingParamsPayload {
+  timeframe: string
+  atr_period: number
+  fast_mult: number
+  slow_mult: number
+  ema_fast_period: number
+  ema_slow_period: number
+  atr_long_period: number
+  min_vol_ratio: number
+  stop_atr_multiplier: number
+  min_stop_atr_multiplier: number
+  use_band_stop: boolean
+  cooldown_candles: number
+  portfolio_cap: number
+  risk_fraction: number
+  max_notional_fraction: number
+  max_total_notional_fraction: number
+  research_leverage: number
+  compound_wallet: boolean
+  pyramid_arm_atr: number
+  pyramid_max_adds: number
+  pyramid_size_mult: number
+  pyramid_max_pair_notional_mult: number
+  pyramid_lock_be_offset: number
+  max_stop_liq_ratio: number
+}
+
+export interface ShortSwingConfigPayload {
+  preset_id: string
+  name: string
+  version: string
+  badge: string
+  description: string
+  config_file: string
+  strategy: string
+  timeframe: string
+  trading_mode: string
+  margin_mode: string
+  dry_run: boolean
+  dry_run_wallet: number
+  fee: number
+  db_url: string
+  pairs: string[]
+  short_swing: Omit<ShortSwingParamsPayload, 'timeframe'>
+}
+
+export interface ShortSwingServiceStatus {
+  preset_id: string
+  running: boolean
+  pids: number[]
+  log_file: string
+  latest_heartbeat: string | null
+  error_count: number
+  warning_count: number
+  line_count: number
+}
+
+export interface ShortSwingOpenPosition {
+  id: number
+  pair: string
+  symbol: string
+  side: 'LONG' | 'SHORT'
+  is_short: boolean
+  open_date_utc: string
+  open_rate: number
+  current_rate: number
+  mark_price: number
+  price_move_pct: number
+  amount: number
+  stake_amount: number
+  leverage: number
+  notional_usdt: number
+  funding_fees: number
+  net_unreal_usdt: number
+  roi_margin_pct: number
+  stop_loss: number | null
+  dist_to_stop_pct: number | null
+  liquidation_price: number | null
+  dist_to_liq_pct: number | null
+  entry_count: number
+  is_pyramided: boolean
+  be_locked: boolean
+  pyr_trigger_price: number | null
+  enter_tag: string | null
+}
+
+export interface ShortSwingClosedTrade {
+  id: number
+  pair: string
+  symbol: string
+  side: 'LONG' | 'SHORT'
+  open_date_utc: string
+  close_date_utc: string
+  open_rate: number
+  close_rate: number | null
+  stake_amount: number
+  leverage: number
+  profit_abs: number
+  profit_pct: number
+  funding_fees: number
+  exit_reason: string
+  is_pyramided: boolean
+}
+
+export interface ShortSwingPortfolioPayload {
+  preset_id: string
+  db_exists: boolean
+  db_path: string
+  initial_wallet_usdt: number
+  realized_wallet_usdt: number
+  realized_pnl_usdt: number
+  unrealized_pnl_usdt: number
+  total_equity_usdt: number
+  total_return_pct: number
+  used_margin_usdt: number
+  free_margin_usdt: number
+  total_notional_usdt: number
+  effective_leverage: number
+  funding_fees_usdt: number
+  open_count: number
+  closed_count: number
+  win_rate_pct: number
+  open_positions: ShortSwingOpenPosition[]
+  closed_trades: ShortSwingClosedTrade[]
+}
+
+export interface ShortSwingWindowReport {
+  timeframe: string
+  window_utc: [string, string]
+  fee_each_side: number
+  starting_balance_usdt: number
+  final_balance_usdt: number
+  net_usdt: number
+  net_return_pct: number
+  cagr_pct: number
+  calmar_ratio: number
+  trades: number
+  pyramid_trades?: number
+  wins: number
+  losses: number
+  win_rate_pct: number
+  profit_factor: number | null
+  relative_drawdown_pct: number
+  closed_drawdown_pct: number
+  avg_hold_hours: number
+  median_hold_hours: number
+  long_trades: number
+  long_net_usdt: number
+  short_trades: number
+  short_net_usdt: number
+  trading_fees_usdt: number
+  funding_fees_usdt: number
+  exit_reasons: Record<string, number>
+  per_pair: { pair: string; trades: number; net_usdt: number; win_rate_pct: number }[]
+  yearly_closed_pnl: {
+    year: number
+    start_equity_usdt: number
+    trades: number
+    net_usdt: number
+    return_pct: number
+    end_equity_usdt: number
+  }[]
+}
+
+export interface ShortSwingDryrunLedgerInfo {
+  preset_id: string
+  name: string
+  short_name: string
+  version: string
+  config_file: string
+  config_rel_path: string
+  timeframe: string
+  leverage: number
+  storage_mode?: 'postgresql' | 'sqlite'
+  pg_schema?: string
+  db_rel_path: string
+  db_exists: boolean
+  db_size_kb: number
+  db_updated_at: string | null
+  open_count: number
+  closed_count: number
+  initial_wallet_usdt: number
+  realized_wallet_usdt: number
+  realized_pnl_usdt: number
+  log_rel_path: string
+  log_exists: boolean
+  log_size_kb: number
+  log_updated_at: string | null
+  running: boolean
+  pids: number[]
+}
+
+export interface ShortSwingAuditReportInfo {
+  id: string
+  label: string
+  version: string
+  rel_path: string
+  exists: boolean
+  size_kb: number
+  updated_at: string | null
+  entry_count: number
+}
+
+export interface ShortSwingMarketDataFile {
+  name: string
+  symbol: string
+  timeframe: string
+  kind: string
+  size_mb: number
+  updated_at: string
+}
+
+export interface ShortSwingMarketDataInfo {
+  rel_dir: string
+  exists: boolean
+  core_ready: boolean
+  file_count: number
+  total_size_mb: number
+  symbols: string[]
+  timeframes: string[]
+  files: ShortSwingMarketDataFile[]
+}
+
+export interface ShortSwingStorageInventory {
+  storage_backend?: 'postgresql' | 'sqlite'
+  database_name?: string
+  dryrun_ledgers: ShortSwingDryrunLedgerInfo[]
+  audit_reports: ShortSwingAuditReportInfo[]
+  market_data: ShortSwingMarketDataInfo
+}
+
+export interface ShortSwingOverviewPayload {
+  preset_id: string
+  config: ShortSwingConfigPayload
+  service: ShortSwingServiceStatus
+  portfolio: ShortSwingPortfolioPayload
+  audited: Record<string, ShortSwingWindowReport> | null
+  presets: ShortSwingPresetSummary[]
+  storage: ShortSwingStorageInventory
+  updated_at: string
+}
+
+export interface ShortSwingChartPayload {
+  preset_id: string
+  symbol: string
+  pair: string
+  timeframe: string
+  source: string
+  params: {
+    atr_period: number
+    atr_long_period: number
+    min_vol_ratio: number
+    fast_mult: number
+    slow_mult: number
+    ema_fast_period: number
+    ema_slow_period: number
+    pyramid_arm_atr: number
+    pyramid_max_adds: number
+  }
+  latest: {
+    time: number
+    close: number
+    live: number
+    atr: number
+    atr_pct: number
+    vol_ratio: number
+    vol_gate_open: boolean
+    fast_dir: number
+    slow_dir: number
+    fast_band: number
+    slow_band: number
+    ema_fast: number | null
+    ema_slow: number | null
+    ema_bull: boolean | null
+  }
+  position: ShortSwingOpenPosition | null
+  candles: { time: number; open: number; high: number; low: number; close: number; volume: number }[]
+  fast_st: { time: number; value: number; dir: number }[]
+  slow_st: { time: number; value: number; dir: number }[]
+  ema_fast: { time: number; value: number }[]
+  ema_slow: { time: number; value: number }[]
+  markers: { time: number; position: 'aboveBar' | 'belowBar'; color: string; shape: 'arrowUp' | 'arrowDown' | 'circle'; text: string }[]
+}
+
+export interface ShortSwingRetestTemplate {
+  base_preset: string
+  timeframe: string
+  risk_fraction: number
+  research_leverage: number
+  min_vol_ratio: number
+  pyramid_arm_atr: number
+  pyramid_max_adds: number
+  pyramid_size_mult: number
+  pyramid_lock_be_offset: number
+}
+
+export interface ShortSwingAuditedEntry {
+  id: string
+  name: string
+  version: string
+  timeframe: string
+  leverage: number
+  pyramid_enabled: boolean
+  report_file?: string
+  retest_template?: ShortSwingRetestTemplate
+  development_2021_2024: ShortSwingWindowReport | null
+  holdout_2025_2026: ShortSwingWindowReport | null
+  full_2021_2026: ShortSwingWindowReport | null
+  full_2021_2026_stress: ShortSwingWindowReport | null
+}
+
+export interface ShortSwingCustomRun {
+  id: string
+  name: string
+  base_preset: string
+  timeframe: string
+  timerange: string
+  fee: number
+  starting_balance: number
+  params: ShortSwingBacktestRunPayload
+  status: 'running' | 'completed' | 'failed'
+  created_by: string
+  created_at: string
+  finished_at: string | null
+  elapsed_sec: number | null
+  summary: ShortSwingWindowReport | null
+  error: string | null
+}
+
+export interface ShortSwingBacktestRunPayload {
+  name: string
+  base_preset: string
+  timeframe: string
+  start_date: string
+  end_date: string
+  fee: number
+  starting_balance: number
+  risk_fraction: number
+  research_leverage: number
+  min_vol_ratio: number
+  pyramid_arm_atr: number
+  pyramid_max_adds: number
+  pyramid_size_mult: number
+  pyramid_lock_be_offset: number
+  notes: string
+}
+
+export interface ShortSwingBacktestsPayload {
+  audited: ShortSwingAuditedEntry[]
+  custom_runs: ShortSwingCustomRun[]
+  active_run_id: string | null
+  history_available: boolean
+  storage?: ShortSwingStorageInventory
 }
 
 export function formatNumber(v: number | null | undefined, digits = 2): string {

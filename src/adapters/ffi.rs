@@ -3,13 +3,14 @@ use std::ops::Range;
 use std::slice;
 
 use crate::application::evaluate_signals::{
-    evaluate_candle_turtle_signals, evaluate_futures_signals, evaluate_signals,
-    evaluate_turtle_signals, InvalidCandle,
+    evaluate_candle_turtle_signals, evaluate_futures_signals, evaluate_short_swing_signals,
+    evaluate_signals, evaluate_turtle_signals, InvalidCandle,
 };
 use crate::domain::{
     candle_turtle::{CandleTurtleSignal, ConfirmationMode},
     futures_strategy::{FuturesSignal, Side},
     market::{Candle, InvalidOhlcv},
+    short_swing::{ShortSwingConfig, ShortSwingSignal},
     strategy::TradeSignal,
     turtle::{TurtlePeriods, TurtleSignal},
 };
@@ -137,6 +138,36 @@ impl From<CandleTurtleSignal> for FfiCandleTurtleSignal {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
+struct FfiShortSwingSignal {
+    enter_long: u8,
+    exit_long: u8,
+    enter_short: u8,
+    exit_short: u8,
+    atr: f64,
+    stop_band: f64,
+}
+
+impl From<ShortSwingSignal> for FfiShortSwingSignal {
+    fn from(signal: ShortSwingSignal) -> Self {
+        let FfiFuturesSignal {
+            enter_long,
+            exit_long,
+            enter_short,
+            exit_short,
+        } = signal.direction.into();
+        Self {
+            enter_long,
+            exit_long,
+            enter_short,
+            exit_short,
+            atr: signal.atr.unwrap_or_default(),
+            stop_band: signal.stop_band.unwrap_or_default(),
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn rust_quant_abi_version() -> u32 {
     1
@@ -248,6 +279,43 @@ unsafe extern "C" fn rust_quant_candle_turtle_signals(
                 periods,
                 mode,
             )
+        })
+    }
+}
+
+/// 输出双层超级趋势短线波段信号、Wilder ATR 和快速止损轨道价。
+/// 无效策略参数返回 `3`，其余返回码与现货/海龟入口一致。
+///
+/// # Safety
+///
+/// 指针约定与 `rust_quant_signals` 相同。输出使用 C 布局：四个方向字节后按 C ABI 对齐两个 `f64`。
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_quant_short_swing_signals(
+    candles: *const FfiCandle,
+    len: usize,
+    atr_period: usize,
+    fast_mult: f64,
+    slow_mult: f64,
+    ema_fast_period: usize,
+    ema_slow_period: usize,
+    atr_long_period: usize,
+    min_vol_ratio: f64,
+    output: *mut FfiShortSwingSignal,
+) -> i32 {
+    let Some(config) = ShortSwingConfig::new(
+        atr_period,
+        fast_mult,
+        slow_mult,
+        ema_fast_period,
+        ema_slow_period,
+        atr_long_period,
+        min_vol_ratio,
+    ) else {
+        return 3;
+    };
+    unsafe {
+        write_signal_batch(candles, len, output, |bars| {
+            evaluate_short_swing_signals(bars.iter().copied().map(Candle::try_from), config)
         })
     }
 }
@@ -543,6 +611,73 @@ mod tests {
                 )
             },
             4
+        );
+        assert_eq!(output, unchanged);
+    }
+
+    #[test]
+    fn short_swing_ffi_reports_signals_atr_stop_band_and_validates_config() {
+        assert_eq!(std::mem::offset_of!(FfiShortSwingSignal, atr), 8);
+        assert_eq!(std::mem::offset_of!(FfiShortSwingSignal, stop_band), 16);
+        let mut candles = Vec::new();
+        let mut price = 100.0_f64;
+        for i in 0..160 {
+            let delta = match i {
+                0..=39 => -1.5,
+                40..=99 => 2.5,
+                _ => -3.0,
+            };
+            let open = price;
+            let close = (price + delta).max(20.0);
+            candles.push(FfiCandle {
+                open,
+                high: open.max(close) + 0.4,
+                low: (open.min(close) - 0.4).max(1.0),
+                close,
+                volume: 100.0,
+            });
+            price = close;
+        }
+        let len = candles.len();
+        let mut output = vec![FfiShortSwingSignal::default(); len];
+        assert_eq!(
+            unsafe {
+                rust_quant_short_swing_signals(
+                    candles.as_ptr(),
+                    len,
+                    10,
+                    2.0,
+                    4.0,
+                    0,
+                    0,
+                    40,
+                    0.70,
+                    output.as_mut_ptr(),
+                )
+            },
+            0
+        );
+        assert!(output.iter().any(|s| s.enter_long == 1 && s.atr > 0.0 && s.stop_band > 0.0));
+        assert!(output.iter().any(|s| s.exit_long == 1));
+        assert!(output.iter().any(|s| s.enter_short == 1));
+
+        let unchanged = output.clone();
+        assert_eq!(
+            unsafe {
+                rust_quant_short_swing_signals(
+                    candles.as_ptr(),
+                    len,
+                    10,
+                    5.0,
+                    4.0,
+                    0,
+                    0,
+                    0,
+                    0.0,
+                    output.as_mut_ptr(),
+                )
+            },
+            3
         );
         assert_eq!(output, unchanged);
     }

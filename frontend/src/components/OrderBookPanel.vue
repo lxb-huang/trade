@@ -228,9 +228,18 @@ const sellSlip = computed(() =>
   ),
 )
 
+const priceDigits = computed(() => {
+  const c = (book.value?.contract || `${props.symbol}_USDT`).toUpperCase()
+  if (c.startsWith('BTC') || c.startsWith('ETH') || c.startsWith('SOL')) return 2
+  const refPx = book.value?.mid_price || 0
+  if (refPx >= 10) return 2
+  if (refPx >= 1) return 3
+  return 4
+})
+
 function fmtPrice(v: number): string {
   if (!v || Number.isNaN(v)) return '--'
-  const digits = v >= 1000 ? 1 : v >= 100 ? 2 : 3
+  const digits = priceDigits.value
   return v.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })
 }
 

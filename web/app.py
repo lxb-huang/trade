@@ -60,6 +60,19 @@ from web.services.process_service import (
     start_service,
     stop_service,
 )
+from web.services.short_swing_service import (
+    ShortSwingBacktestRunRequest,
+    ShortSwingParamsUpdate,
+    control_short_swing_service,
+    delete_short_swing_backtest_run,
+    get_short_swing_backtests,
+    get_short_swing_chart,
+    get_short_swing_overview,
+    read_short_swing_config,
+    read_short_swing_logs,
+    start_short_swing_backtest_run,
+    update_short_swing_params,
+)
 from web.services.trade_service import get_fast_portfolio_snapshot, get_portfolio_snapshot, refresh_trade_cache
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -747,6 +760,154 @@ async def api_test_email(
     if not res["ok"]:
         raise HTTPException(status_code=500, detail="\n".join(res["output"]) or "测试邮件发送失败")
     return res
+
+
+# ---------------------- 短线波段 V3 多策略独立控制台接口 ----------------------
+
+
+@app.get("/api/short-swing/overview")
+async def api_short_swing_overview(
+    preset: str = Query(default="v3_5x"),
+    _: dict = Depends(require_permission("overview:view")),
+):
+    market = market_service.get_snapshots()
+    try:
+        return await asyncio.to_thread(get_short_swing_overview, preset, market["by_pair"])
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/short-swing/chart/{symbol}")
+async def api_short_swing_chart(
+    symbol: str,
+    preset: str = Query(default="v3_5x"),
+    timeframe: str | None = Query(default=None),
+    limit: int = Query(default=260, ge=60, le=600),
+    user: dict = Depends(require_auth_user),
+):
+    if not (user_has_permission(user, "overview:view") or user_has_permission(user, "charts:view")):
+        raise HTTPException(status_code=403, detail="缺少图表查看权限")
+    market = market_service.get_snapshots()
+    try:
+        return await asyncio.to_thread(get_short_swing_chart, preset, symbol, timeframe, limit, market["by_pair"])
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.get("/api/short-swing/backtests")
+async def api_short_swing_backtests(user: dict = Depends(require_auth_user)):
+    if not (user_has_permission(user, "overview:view") or user_has_permission(user, "backtest:view")):
+        raise HTTPException(status_code=403, detail="缺少回测查看权限")
+    return await asyncio.to_thread(get_short_swing_backtests)
+
+
+@app.post("/api/short-swing/backtests/runs")
+async def api_create_short_swing_backtest(
+    payload: ShortSwingBacktestRunRequest,
+    request: Request,
+    user: dict = Depends(require_permission("backtest:run")),
+):
+    try:
+        run = await asyncio.to_thread(start_short_swing_backtest_run, payload, user["username"])
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    auth_manager.record_audit(
+        user["username"],
+        "start_short_swing_backtest",
+        f"id={run['id']} preset={payload.base_preset} tf={payload.timeframe} range={payload.start_date}-{payload.end_date} lev={payload.research_leverage}x pyr={payload.pyramid_max_adds}",
+        _client_ip(request),
+    )
+    return run
+
+
+@app.delete("/api/short-swing/backtests/runs/{run_id}")
+async def api_delete_short_swing_backtest(
+    run_id: str,
+    request: Request,
+    user: dict = Depends(require_permission("backtest:delete")),
+):
+    try:
+        res = await asyncio.to_thread(delete_short_swing_backtest_run, run_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    auth_manager.record_audit(user["username"], "delete_short_swing_backtest", f"id={run_id}", _client_ip(request))
+    return res
+
+
+@app.get("/api/short-swing/config/{preset}")
+async def api_get_short_swing_config(
+    preset: str,
+    user: dict = Depends(require_auth_user),
+):
+    if not (user_has_permission(user, "overview:view") or user_has_permission(user, "settings:view")):
+        raise HTTPException(status_code=403, detail="缺少配置查看权限")
+    try:
+        return await asyncio.to_thread(read_short_swing_config, preset)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.put("/api/short-swing/config/{preset}")
+async def api_update_short_swing_config(
+    preset: str,
+    payload: ShortSwingParamsUpdate,
+    request: Request,
+    user: dict = Depends(require_permission("config:edit")),
+):
+    try:
+        updated = await asyncio.to_thread(update_short_swing_params, preset, payload, user["username"])
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    auth_manager.record_audit(
+        user["username"],
+        "update_short_swing_config",
+        f"preset={preset} tf={payload.timeframe} lev={payload.research_leverage}x risk={payload.risk_fraction} vr={payload.min_vol_ratio} pyr={payload.pyramid_max_adds}@{payload.pyramid_arm_atr}",
+        _client_ip(request),
+    )
+    return {"ok": True, "config": updated, "note": "短线波段参数已保存（dry_run 安全锁已强制开启），重启该档模拟引擎后生效。"}
+
+
+@app.post("/api/short-swing/services/{preset}/{action}")
+async def api_control_short_swing_service(
+    preset: str,
+    action: Literal["start", "stop", "restart"],
+    request: Request,
+    user: dict = Depends(require_permission("service:control")),
+):
+    try:
+        res = await asyncio.to_thread(control_short_swing_service, preset, action)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    auth_manager.record_audit(
+        user["username"],
+        f"short_swing_service_{action}",
+        f"preset={preset}",
+        _client_ip(request),
+    )
+    return {"ok": True, **res}
+
+
+@app.get("/api/short-swing/logs/{preset}")
+async def api_short_swing_logs(
+    preset: str,
+    limit: int = Query(default=200, ge=20, le=1000),
+    hide_heartbeat: bool = Query(default=True),
+    level: Literal["ALL", "TRADE", "WARNING", "ERROR"] = Query(default="ALL"),
+    keyword: str = Query(default=""),
+    user: dict = Depends(require_auth_user),
+):
+    if not (user_has_permission(user, "overview:view") or user_has_permission(user, "logs:view")):
+        raise HTTPException(status_code=403, detail="缺少日志查看权限")
+    try:
+        return await asyncio.to_thread(read_short_swing_logs, preset, limit, hide_heartbeat, level, keyword)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 # ---------------------- WebSocket 毫秒级实时推送 ----------------------
