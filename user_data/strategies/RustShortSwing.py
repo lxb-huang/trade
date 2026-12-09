@@ -14,6 +14,7 @@ from datetime import datetime, timedelta
 from functools import cached_property
 
 import numpy as np
+import pandas as pd
 from pandas import DataFrame
 
 from freqtrade.constants import Config
@@ -32,6 +33,9 @@ else:
 
 
 PORTFOLIO_PAIRS = ("BTC/USDT:USDT", "ETH/USDT:USDT", "SOL/USDT:USDT")
+SOL_PAIR = PORTFOLIO_PAIRS[2]
+HOURLY_VOL_FAST_WINDOW = 72
+HOURLY_VOL_SLOW_WINDOW = 480
 ALLOWED_TIMEFRAMES = ("5m", "15m", "30m")
 SIGNAL_FIELDS = ("enter_long", "exit_long", "enter_short", "exit_short")
 SHORT_SWING_SETTINGS = {
@@ -63,6 +67,8 @@ SHORT_SWING_SETTINGS = {
     "fast_reentry_only",
     "same_dir_risk_decay",
     "btc_long_momentum_hours",
+    "sol_trend_lookback_hours",
+    "short_vol_ratio_min",
 }
 INT_SETTINGS = {
     "atr_period",
@@ -74,6 +80,7 @@ INT_SETTINGS = {
     "pyramid_max_adds",
     "consensus_mode",
     "btc_long_momentum_hours",
+    "sol_trend_lookback_hours",
 }
 BOOL_SETTINGS = {"use_band_stop", "compound_wallet", "fast_reentry_only"}
 MAX_RISK_FRACTION = 0.05
@@ -264,6 +271,8 @@ class RustShortSwing(IStrategy):
     fast_reentry_only = False
     same_dir_risk_decay = 1.0
     btc_long_momentum_hours = 0
+    sol_trend_lookback_hours = 0
+    short_vol_ratio_min = 0.0
 
     minimal_roi = {}
     stoploss = -0.99
@@ -311,6 +320,13 @@ class RustShortSwing(IStrategy):
         if self.cooldown_candles <= 0:
             return []
         return [{"method": "CooldownPeriod", "stop_duration_candles": self.cooldown_candles}]
+
+    def informative_pairs(self) -> list[tuple[str, str]]:
+        return [
+            (pair, "1h")
+            for pair in self.allowed_pairs
+            if self.short_vol_ratio_min > 0 or (pair == SOL_PAIR and self.sol_trend_lookback_hours > 0)
+        ]
 
     def version(self) -> str:
         if self.consensus_mode != 0 or self.fast_reentry_only or self.same_dir_risk_decay < 1.0:
@@ -413,6 +429,12 @@ class RustShortSwing(IStrategy):
             or not (math.isfinite(self.research_leverage) and self.research_leverage >= 1.0)
         ):
             raise OperationalException("Invalid Short Swing indicator, stop, risk, notional cap, or leverage.")
+        if (
+            not 0 <= self.sol_trend_lookback_hours < self.startup_candle_count
+            or self.short_vol_ratio_min < 0.0
+            or (self.short_vol_ratio_min > 0.0 and self.startup_candle_count <= HOURLY_VOL_SLOW_WINDOW)
+        ):
+            raise OperationalException("Invalid Short Swing hourly entry filter parameters.")
 
         wallet = self.config.get("dry_run_wallet")
         tradable_ratio = self.config.get("tradable_balance_ratio", 0.99)
@@ -892,6 +914,39 @@ class RustShortSwing(IStrategy):
             return "swing_unprotected"
         return None
 
+    def _populate_hourly_entry_filters(self, dataframe: DataFrame, pair: str) -> None:
+        use_sol_trend = pair == SOL_PAIR and self.sol_trend_lookback_hours > 0
+        use_short_volatility = self.short_vol_ratio_min > 0
+        if not use_sol_trend and not use_short_volatility:
+            return
+
+        hourly = self.dp.get_pair_dataframe(pair, "1h")
+        if hourly.empty:
+            if self.config.get("runmode") == RunMode.BACKTEST:
+                raise OperationalException(f"Missing 1h futures candles for Short Swing entry filters on {pair}.")
+            prices = pd.Series(index=pd.DatetimeIndex([], tz="UTC"), dtype=float)
+        else:
+            dates = pd.to_datetime(hourly["date"], utc=True)
+            if not dates.is_unique or not dates.eq(dates.dt.floor("h")).all():
+                raise OperationalException(f"Expected unique hourly candle opens for {pair}.")
+            prices = pd.Series(hourly["close"].to_numpy(), index=dates)
+            prices = prices.where(np.isfinite(prices) & prices.gt(0))
+
+        # Use only hours that have closed by the time the signal candle closes.
+        signal_close = pd.to_datetime(dataframe["date"], utc=True) + timedelta(minutes=timeframe_to_minutes(self.timeframe))
+        completed_hour = signal_close.dt.floor("h") - timedelta(hours=1)
+        if use_sol_trend:
+            latest = completed_hour.map(prices)
+            earlier = (completed_hour - timedelta(hours=self.sol_trend_lookback_hours)).map(prices)
+            dataframe["sol_long_trend_ok"] = latest.gt(earlier)
+            dataframe["sol_short_trend_ok"] = latest.lt(earlier)
+        if use_short_volatility:
+            returns = np.log(prices.sort_index().asfreq("h")).diff()
+            fast_volatility = returns.rolling(HOURLY_VOL_FAST_WINDOW).std()
+            slow_volatility = returns.rolling(HOURLY_VOL_SLOW_WINDOW).std()
+            ratio = completed_hour.map(fast_volatility / slow_volatility.where(slow_volatility.gt(0)))
+            dataframe["short_hourly_volatility_ok"] = np.isfinite(ratio) & ratio.ge(self.short_vol_ratio_min)
+
     def populate_indicators(self, dataframe: DataFrame, metadata: dict) -> DataFrame:
         pair = metadata["pair"]
         if pair not in self.allowed_pairs:
@@ -922,6 +977,7 @@ class RustShortSwing(IStrategy):
                 dataframe["btc_long_momentum_ok"] = (
                     np.isfinite(close) & np.isfinite(earlier_close) & earlier_close.gt(0) & close.gt(earlier_close)
                 )
+        self._populate_hourly_entry_filters(dataframe, pair)
         return dataframe
 
     def populate_entry_trend(self, dataframe: DataFrame, metadata: dict) -> DataFrame:
@@ -931,6 +987,10 @@ class RustShortSwing(IStrategy):
             dataframe[column] = dataframe[f"rust_{column}"]
             if side == "long" and self.btc_long_momentum_hours:
                 dataframe.loc[~dataframe["btc_long_momentum_ok"], column] = 0
+            if self.sol_trend_lookback_hours > 0 and metadata["pair"] == SOL_PAIR:
+                dataframe.loc[~dataframe[f"sol_{side}_trend_ok"], column] = 0
+            if side == "short" and self.short_vol_ratio_min > 0:
+                dataframe.loc[~dataframe["short_hourly_volatility_ok"], column] = 0
             entered = dataframe[column].eq(1)
             if entered.any():
                 if include_strength:

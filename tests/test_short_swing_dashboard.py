@@ -234,21 +234,23 @@ class ShortSwingDashboardTest(unittest.TestCase):
     def test_overview_backtests_and_multitimeframe_chart(self) -> None:
         self._login()
 
-        # V3 5x 与 V3 6x 概览均正确加载 5 套预设及千倍审计数据
+        # 两个 V3 与一个 V4 预设可在控制台选择。
         ov5 = self.client.get("/api/short-swing/overview?preset=v3_5x")
         self.assertEqual(ov5.status_code, 200)
         data5 = ov5.json()
-        self.assertEqual(len(data5["presets"]), 5)
+        self.assertEqual([preset["id"] for preset in data5["presets"]], ["v3_5x", "v3_6x", "v4_5x"])
         self.assertEqual(data5["config"]["short_swing"]["research_leverage"], 5.0)
         self.assertEqual(data5["config"]["short_swing"]["pyramid_max_adds"], 1)
         self.assertGreater(data5["audited"]["full_2021_2026"]["final_balance_usdt"], 1_000_000.0)
         # 验证本地模拟盘账本 / 审计报告 / 行情库盘点数据
         storage = data5["storage"]
-        self.assertEqual(len(storage["dryrun_ledgers"]), 5)
+        self.assertEqual(len(storage["dryrun_ledgers"]), 3)
         ledger_map = {item["preset_id"]: item for item in storage["dryrun_ledgers"]}
         self.assertIn("trades-short-swing-dryrun.sqlite", ledger_map["v3_5x"]["db_rel_path"])
         self.assertIn("trades-short-swing-v3-6x-dryrun.sqlite", ledger_map["v3_6x"]["db_rel_path"])
+        self.assertIn("trades-short-swing-v4-convex-tuned-dryrun.sqlite", ledger_map["v4_5x"]["db_rel_path"])
         self.assertTrue(any(r["id"] == "v3_audit" and r["exists"] for r in storage["audit_reports"]))
+        self.assertTrue(any(r["id"] == "v4_audit" and r["exists"] for r in storage["audit_reports"]))
         self.assertTrue(storage["market_data"]["core_ready"])
         self.assertGreaterEqual(storage["market_data"]["file_count"], 12)
 
@@ -258,6 +260,30 @@ class ShortSwingDashboardTest(unittest.TestCase):
         self.assertEqual(data6["config"]["short_swing"]["research_leverage"], 6.0)
         self.assertGreater(data6["audited"]["full_2021_2026"]["final_balance_usdt"], 1_080_000.0)
 
+        v4 = self.client.get("/api/short-swing/config/v4_5x")
+        self.assertEqual(v4.status_code, 200)
+        cfg = v4.json()
+        self.assertEqual(cfg["version"], "V4")
+        settings = cfg["short_swing"]
+        self.assertEqual(settings["consensus_mode"], 1)
+        self.assertEqual(settings["same_dir_risk_decay"], 0.88)
+        self.assertTrue(settings["fast_reentry_only"])
+        v4_overview = self.client.get("/api/short-swing/overview?preset=v4_5x")
+        self.assertEqual(v4_overview.status_code, 200)
+        v4_data = v4_overview.json()
+        v4_card = next(item for item in v4_data["presets"] if item["id"] == "v4_5x")
+        self.assertAlmostEqual(v4_card["audited_full_final_usdt"], 296408.87, places=2)
+        self.assertAlmostEqual(v4_card["audited_ex21_multiple"], 59.48, places=2)
+        self.assertIsNone(v4_card["audited_oos_return_pct"])
+        self.assertEqual(v4_data["audited"]["ex21_2022_2026"]["window_utc"][0], "2022-01-01")
+        req = short_swing_service.ShortSwingBacktestRunRequest(name="V4 default", base_preset="v4_5x")
+        self.assertEqual(req.pyramid_size_mult, settings["pyramid_size_mult"])
+        self.assertEqual(req.pyramid_lock_be_offset, settings["pyramid_lock_be_offset"])
+        saved = self.client.put("/api/short-swing/config/v4_5x", json={**settings, "risk_fraction": 0.02})
+        self.assertEqual(saved.status_code, 200)
+        self.assertEqual(saved.json()["config"]["short_swing"], {**settings, "risk_fraction": 0.02})
+        self.assertEqual(self.client.get("/api/short-swing/chart/BTC?preset=v4_5x&timeframe=30m").status_code, 200)
+
         # 回测审计对比表包含 V3/V2/V1 全部归档记录，且每行均可一键重测
         bt = self.client.get("/api/short-swing/backtests")
         self.assertEqual(bt.status_code, 200)
@@ -266,6 +292,10 @@ class ShortSwingDashboardTest(unittest.TestCase):
         self.assertIn("v3_5x", ids)
         self.assertIn("v3_6x", ids)
         self.assertIn("v2_balanced", ids)
+        v4_audit = next(item for item in bt_data["audited"] if item["id"] == "v4_5x")
+        self.assertEqual(v4_audit["full_2021_2026"]["trades"], 935)
+        self.assertEqual(v4_audit["full_2021_2026"]["window_utc_exact"][1], "2026-12-08T08:00:00+00:00")
+        self.assertAlmostEqual(v4_audit["full_2021_2026_stress"]["final_balance_usdt"], 174130.58, places=2)
         from scripts.run_short_swing_backtest import run_backtest, summarize_short_swing
         self.assertTrue(callable(run_backtest) and callable(summarize_short_swing))
         for item in bt_data["audited"]:
@@ -464,7 +494,7 @@ class ShortSwingDashboardTest(unittest.TestCase):
             ).scalar()
             cfg_cnt = conn.execute(text("SELECT COUNT(*) FROM short_swing_configs")).scalar()
         self.assertGreaterEqual(int(seed_cnt or 0), 5)
-        self.assertEqual(int(cfg_cnt or 0), 5)
+        self.assertEqual(int(cfg_cnt or 0), 3)
 
         short_swing_service._insert_custom_run_db({
             "id": "deadbeef",
@@ -500,7 +530,7 @@ class ShortSwingDashboardTest(unittest.TestCase):
         )
         self.assertEqual(dry["target_backend"], "postgresql")
         self.assertEqual(dry["database_name"], "lxb_trade")
-        self.assertEqual(dry["seeded_configs"], 5)
+        self.assertEqual(dry["seeded_configs"], 3)
         self.assertTrue((ROOT / "deploy" / "sql" / "add_short_swing_pg_comments.sql").exists())
 
     def test_desired_running_persistence_k8s_control_and_orderbook_5ms_interval(self) -> None:

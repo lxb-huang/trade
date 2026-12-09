@@ -1,11 +1,10 @@
 <template>
   <div class="space-y-5">
-    <!-- 顶部多策略档位切换条（V3 5x / V3 6x / V2 均衡 / V2 5m / V2 15m） -->
     <div class="terminal-card p-4 space-y-3">
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div class="flex flex-wrap items-center gap-2.5">
           <span class="px-2.5 py-1 rounded-md text-xs font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 num-mono">
-            RustShortSwing · V3
+            RustShortSwing · {{ overview?.config.version || 'V3 / V4' }}
           </span>
           <h2 class="text-base font-semibold text-slate-100">短线波段多策略控制台（5m / 15m / 30m）</h2>
           <span class="text-xs text-slate-400">独立隔离运行，不影响原有 P5 4h 海龟策略</span>
@@ -61,8 +60,11 @@
             <span class="text-sm font-bold num-mono" :class="p.version === 'V3' ? 'text-emerald-400' : 'text-sky-300'">
               {{ p.audited_full_final_usdt ? `${(p.audited_full_final_usdt / 1000).toFixed(1)}x` : '--' }}
             </span>
-            <span class="text-[11px] text-slate-400 num-mono">
-              OOS {{ p.audited_oos_return_pct !== null ? formatSigned(p.audited_oos_return_pct, 1, '%') : '--' }}
+            <span v-if="p.audited_ex21_multiple != null" class="text-[11px] text-slate-400 num-mono">
+              2022 起 {{ p.audited_ex21_multiple.toFixed(2) }}x
+            </span>
+            <span v-else-if="p.audited_oos_return_pct != null" class="text-[11px] text-slate-400 num-mono">
+              OOS {{ formatSigned(p.audited_oos_return_pct, 1, '%') }}
             </span>
           </div>
           <div class="mt-1.5 flex items-center justify-between text-[10px] text-slate-400 num-mono">
@@ -162,7 +164,6 @@
         </div>
       </div>
 
-      <!-- V3 策略引擎机制摘要条 -->
       <div v-if="overview" class="terminal-card p-4">
         <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
           <div>
@@ -176,9 +177,14 @@
         </div>
         <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 text-xs">
           <div class="rounded-lg bg-slate-900/70 border border-slate-800 p-2.5">
-            <div class="text-slate-400">双层超级趋势</div>
+            <div class="text-slate-400">{{ overview.config.short_swing.consensus_mode === 1 ? '三速慢线共识' : '双层超级趋势' }}</div>
             <div class="num-mono font-semibold text-slate-100 mt-0.5">
-              ATR({{ overview.config.short_swing.atr_period }}) · {{ overview.config.short_swing.fast_mult }} / {{ overview.config.short_swing.slow_mult }}
+              <template v-if="overview.config.short_swing.consensus_mode === 1">
+                {{ v4SlowMultipliers }} × ATR
+              </template>
+              <template v-else>
+                ATR({{ overview.config.short_swing.atr_period }}) · {{ overview.config.short_swing.fast_mult }} / {{ overview.config.short_swing.slow_mult }}
+              </template>
             </div>
           </div>
           <div class="rounded-lg bg-slate-900/70 border border-slate-800 p-2.5">
@@ -202,7 +208,7 @@
             </div>
           </div>
           <div class="rounded-lg bg-slate-900/70 border border-slate-800 p-2.5">
-            <div class="text-slate-400">V3 浮盈金字塔加仓</div>
+            <div class="text-slate-400">浮盈金字塔加仓</div>
             <div
               class="num-mono font-semibold mt-0.5"
               :class="overview.config.short_swing.pyramid_max_adds > 0 ? 'text-emerald-300' : 'text-slate-400'"
@@ -269,7 +275,7 @@
               </div>
             </template>
           </el-table-column>
-          <el-table-column label="V3 加仓 / 保本状态" width="175">
+          <el-table-column label="加仓 / 保本状态" width="175">
             <template #default="{ row }">
               <div class="flex flex-wrap gap-1">
                 <el-tag v-if="row.is_pyramided" type="success" size="small" effect="plain">
@@ -344,7 +350,7 @@
           </el-table-column>
           <el-table-column label="加仓" width="75" align="center">
             <template #default="{ row }">
-              <el-tag v-if="row.is_pyramided" type="success" size="small" effect="plain">V3 加仓</el-tag>
+              <el-tag v-if="row.is_pyramided" type="success" size="small" effect="plain">已加仓</el-tag>
               <span v-else class="text-xs text-slate-500">-</span>
             </template>
           </el-table-column>
@@ -365,13 +371,12 @@
         </el-table>
       </div>
 
-      <!-- V3 / V2 模拟盘账本与本地数据文件总览（实时盘点磁盘文件状态） -->
       <div v-if="overview?.storage" class="space-y-4">
         <div class="terminal-card p-5">
           <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
             <div>
               <div class="flex flex-wrap items-center gap-2">
-                <h3 class="text-sm font-semibold text-slate-100">V3 / V2 各档位模拟盘数据与账本总览（独立隔离于 P5）</h3>
+                <h3 class="text-sm font-semibold text-slate-100">短线波段模拟盘账本</h3>
                 <el-tag
                   :type="overview.storage.storage_backend === 'postgresql' ? 'success' : 'info'"
                   size="small"
@@ -385,7 +390,7 @@
                 </el-tag>
               </div>
               <p class="text-xs text-slate-400 mt-0.5">
-                展示全部 5 套短线策略的账本位置（PostgreSQL 独立 Schema / 本地 SQLite）、实时状态与日志路径，支持直接启停两套 V3 模拟盘
+                查看各预设的账本位置、运行状态与日志，也可启停模拟盘。
               </p>
             </div>
             <el-button size="small" @click="featherDialogOpen = true">
@@ -678,7 +683,7 @@
       <div class="terminal-card p-4 flex flex-wrap items-center justify-between gap-3">
         <div class="flex flex-wrap items-center gap-2.5">
           <span class="px-2.5 py-1 rounded-md text-xs font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 num-mono">
-            Gate 2021-01-01 ~ 2026-12-07 · 原生 Freqtrade 2026.11
+            Gate · {{ activeBacktestWindow || '原生 Freqtrade 2026.11' }}
           </span>
           <span class="text-xs text-slate-400">
             基准单边 0.075% · 压力 0.100% · 真实资金费 · 锁定 Gate 风险档位
@@ -705,6 +710,15 @@
         </div>
       </div>
 
+      <div v-if="ex21Reports.length" class="terminal-card flex flex-wrap items-baseline gap-x-5 gap-y-2 p-4 text-xs text-slate-300">
+        <span class="font-semibold">{{ overview?.config.name }} · 2022 年起</span>
+        <span v-for="report in ex21Reports" :key="report.fee_each_side" class="num-mono">
+          单边 {{ (report.fee_each_side * 100).toFixed(3) }}% ·
+          {{ formatNumber(report.final_balance_usdt, 2) }} USDT
+          ({{ (report.final_balance_usdt / report.starting_balance_usdt).toFixed(2) }}x)
+        </span>
+      </div>
+
       <!-- 双图表区：逐年复利对比 & 选中方案分币种/多空贡献 -->
       <div class="grid grid-cols-1 xl:grid-cols-3 gap-4">
         <div class="terminal-card p-5 xl:col-span-2">
@@ -715,7 +729,7 @@
                   自定义重测 #{{ selectedCustomRun.id }}（{{ selectedCustomRun.name }}）· 逐年收益率对比
                 </template>
                 <template v-else>
-                  2021–2026 逐年复利收益率对比（{{ selectedAudit?.name || 'V3 5x 主力千倍档' }} vs V3 6x vs V2 低回撤）
+                  逐年复利收益率对比（{{ selectedAudit?.name || overview?.config.name || '所选预设' }}）
                 </template>
               </h3>
               <p class="text-xs text-slate-400 mt-0.5">
@@ -735,7 +749,7 @@
 
         <div class="terminal-card p-5">
           <h3 class="text-sm font-semibold text-slate-100 mb-1">
-            {{ selectedCustomRun ? selectedCustomRun.name : selectedAudit?.name || 'V3 5x' }} · 分币种净盈利（USDT）
+            {{ selectedCustomRun ? selectedCustomRun.name : selectedAudit?.name || overview?.config.name || '所选预设' }} · 分币种净盈利（USDT）
           </h3>
           <p v-if="activeChartReport" class="text-xs text-slate-400 num-mono mb-3">
             多头 {{ formatSigned(activeChartReport.long_net_usdt, 0) }} · 空头 {{ formatSigned(activeChartReport.short_net_usdt, 0) }}
@@ -748,7 +762,7 @@
       <div class="terminal-card p-5">
         <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
           <div>
-            <h3 class="text-sm font-semibold text-slate-100">V1 → V2 → V3 官方原生 Freqtrade 2021–2026 全周期审计对比表</h3>
+            <h3 class="text-sm font-semibold text-slate-100">原生 Freqtrade 全区间回测归档</h3>
             <p class="text-xs text-slate-400 mt-0.5">
               点击行可切换上方图表；点击右侧「详情」查看 6 年逐年复利与出场分布，点击「重新回测」用原生 Freqtrade 引擎实时重跑
             </p>
@@ -1011,7 +1025,7 @@
           <div class="terminal-card p-5">
             <div class="flex flex-wrap items-center justify-between gap-2 mb-4">
               <div>
-                <h3 class="text-sm font-semibold text-slate-100">V3 / V2 策略参数编辑（仅写入当前选中预设）</h3>
+                <h3 class="text-sm font-semibold text-slate-100">当前预设参数</h3>
                 <p class="text-xs text-slate-400 mt-0.5">后台强制保持 dry_run=true，保存后点击「安全重启」生效</p>
               </div>
               <div class="flex items-center gap-2">
@@ -1063,13 +1077,13 @@
               <el-form-item label="组合总名义上限 (x)">
                 <el-input-number v-model="paramForm.max_total_notional_fraction" :min="1" :max="8" :step="0.25" style="width: 100%" :disabled="!canEditConfig" />
               </el-form-item>
-              <el-form-item label="V3 浮盈加仓次数 (0=关)">
+              <el-form-item label="浮盈加仓次数 (0=关)">
                 <el-input-number v-model="paramForm.pyramid_max_adds" :min="0" :max="2" style="width: 100%" :disabled="!canEditConfig" />
               </el-form-item>
-              <el-form-item label="V3 加仓触发 (ATR)">
+              <el-form-item label="加仓触发 (ATR)">
                 <el-input-number v-model="paramForm.pyramid_arm_atr" :min="0" :max="30" :step="0.5" style="width: 100%" :disabled="!canEditConfig" />
               </el-form-item>
-              <el-form-item label="V3 保本锁偏移">
+              <el-form-item label="保本锁偏移">
                 <el-input-number v-model="paramForm.pyramid_lock_be_offset" :min="0" :max="0.04" :step="0.001" style="width: 100%" :disabled="!canEditConfig" />
               </el-form-item>
               <el-form-item label="加仓单笔扩容倍数">
@@ -1162,7 +1176,8 @@
           <el-input v-model="runForm.name" placeholder="例如：V3 5x 2025-2026 样本外复核" />
         </el-form-item>
         <el-form-item label="基准模板">
-          <el-select v-model="runForm.base_preset" style="width: 100%" @change="applyRunPresetTemplate">
+          <el-select v-model="runForm.base_preset" style="width: 100%" :loading="loadingRunPreset" @change="applyRunPresetTemplate">
+            <el-option v-if="!presetList.some((p) => p.id === runForm.base_preset)" :label="`历史模板 · ${runForm.base_preset}`" :value="runForm.base_preset" />
             <el-option v-for="p in presetList" :key="p.id" :label="p.name" :value="p.id" />
           </el-select>
         </el-form-item>
@@ -1191,16 +1206,16 @@
         <el-form-item label="单边手续费率">
           <el-input-number v-model="runForm.fee" :min="0.0001" :max="0.005" :step="0.00025" :precision="5" style="width: 100%" />
         </el-form-item>
-        <el-form-item label="V3 浮盈加仓次数 (0=关)">
+        <el-form-item label="浮盈加仓次数 (0=关)">
           <el-input-number v-model="runForm.pyramid_max_adds" :min="0" :max="2" style="width: 100%" @change="syncRunPyramidArm" />
         </el-form-item>
-        <el-form-item label="V3 加仓触发 (ATR)">
+        <el-form-item label="加仓触发 (ATR)">
           <el-input-number v-model="runForm.pyramid_arm_atr" :min="0" :max="30" :step="0.5" :disabled="runForm.pyramid_max_adds === 0" style="width: 100%" />
         </el-form-item>
       </el-form>
       <template #footer>
         <el-button @click="runDialogOpen = false">取消</el-button>
-        <el-button type="primary" :loading="submittingRun" @click="submitCustomRun">立即执行回测</el-button>
+        <el-button type="primary" :loading="submittingRun" :disabled="loadingRunPreset || runPresetLoadFailed" @click="submitCustomRun">立即执行回测</el-button>
       </template>
     </el-dialog>
 
@@ -1371,6 +1386,10 @@ const canDeleteBacktest = computed(() => store.hasPermission('short_swing:backte
 const overview = ref<ShortSwingOverviewPayload | null>(null)
 const loadingOverview = ref(false)
 const presetList = computed(() => overview.value?.presets || [])
+const v4SlowMultipliers = computed(() => {
+  const slow = overview.value?.config.short_swing.slow_mult ?? 0
+  return [slow * 0.75, slow, slow * 1.25].map((value) => Number(value.toFixed(2))).join(' / ')
+})
 const auditedFull = computed(() => overview.value?.audited?.full_2021_2026 ?? null)
 const auditedOos = computed(() => overview.value?.audited?.holdout_2025_2026 ?? null)
 const featherDialogOpen = ref(false)
@@ -1414,12 +1433,23 @@ let btPollTimer: number | null = null
 
 const selectedAudit = computed<ShortSwingAuditedEntry | null>(() => {
   const list = backtests.value?.audited || []
-  return list.find((a) => a.id === selectedAuditId.value) || list[0] || null
+  return list.find((a) => a.id === selectedAuditId.value) ?? null
 })
 
 const activeChartReport = computed(() => {
   if (selectedCustomRun.value?.summary) return selectedCustomRun.value.summary
   return selectedAudit.value?.full_2021_2026 ?? null
+})
+
+const activeBacktestWindow = computed(() => {
+  const report = activeChartReport.value
+  const window = report?.window_utc_exact ?? report?.window_utc
+  return window ? `${window.map((date) => date.replace('T', ' ').slice(0, 16)).join(' 至 ')} UTC` : ''
+})
+
+const ex21Reports = computed(() => {
+  const reports = overview.value?.audited
+  return reports ? [reports.ex21_2022_2026, reports.ex21_2022_2026_stress].filter(Boolean) : []
 })
 
 const auditDetailWindows = computed(() => {
@@ -1471,6 +1501,8 @@ const paramForm = reactive<ShortSwingParamsPayload>({
 
 const runDialogOpen = ref(false)
 const submittingRun = ref(false)
+const loadingRunPreset = ref(false)
+const runPresetLoadFailed = ref(false)
 const runForm = reactive<ShortSwingBacktestRunPayload>({
   name: 'V3 5x 样本外复核',
   base_preset: 'v3_5x',
@@ -1512,7 +1544,8 @@ async function loadOverview() {
 async function selectPreset(presetId: string) {
   if (activePreset.value === presetId) return
   activePreset.value = presetId
-  if (['v3_5x', 'v3_6x', 'v2_balanced', 'v2_5m', 'v2_15m'].includes(presetId)) {
+  selectedCustomRun.value = null
+  if (presetList.value.some((preset) => preset.id === presetId)) {
     selectedAuditId.value = presetId
   }
   await loadOverview()
@@ -1827,13 +1860,9 @@ function renderBacktestCharts(retryCount = 0) {
   disposeBacktestCharts()
 
   const list = backtests.value?.audited || []
-  const pickSeries = (id: string, fallbackIdx: number) =>
-    list.find((a) => a.id === id) || list[fallbackIdx] || null
-
   const customReport = selectedCustomRun.value?.summary ?? null
-  const primary = selectedAudit.value || pickSeries('v3_5x', 0)
-  const v3_6x = pickSeries('v3_6x', 1)
-  const v2_bal = pickSeries('v2_balanced', 3)
+  const primary = selectedAudit.value
+  const benchmarks = primary ? list.filter((row) => ['v3_5x', 'v3_6x'].includes(row.id) && row.id !== primary.id) : []
 
   const years = customReport
     ? (customReport.yearly_closed_pnl || []).map((y) => y.year)
@@ -1866,22 +1895,13 @@ function renderBacktestCharts(retryCount = 0) {
         label: { show: true, position: 'top', color: '#a7f3d0', fontSize: 10, formatter: (p: any) => `${Math.round(Number(p.value))}%` },
       })
     }
-    if (v3_6x && v3_6x.id !== primary?.id) {
+    for (const benchmark of benchmarks) {
       series.push({
-        name: v3_6x.name,
+        name: benchmark.name,
         type: 'bar',
         barMaxWidth: 26,
-        data: getYr(v3_6x.full_2021_2026),
-        itemStyle: { color: '#38bdf8', borderRadius: [4, 4, 0, 0] },
-      })
-    }
-    if (v2_bal && v2_bal.id !== primary?.id) {
-      series.push({
-        name: v2_bal.name,
-        type: 'bar',
-        barMaxWidth: 26,
-        data: getYr(v2_bal.full_2021_2026),
-        itemStyle: { color: '#f59e0b', borderRadius: [4, 4, 0, 0] },
+        data: getYr(benchmark.full_2021_2026),
+        itemStyle: { color: benchmark.id === 'v3_5x' ? '#38bdf8' : '#f59e0b', borderRadius: [4, 4, 0, 0] },
       })
     }
   }
@@ -1982,14 +2002,16 @@ function applyWindowPreset(startDate: string, endDate: string, fee: number, suff
 
 function openRunDialog() {
   runForm.base_preset = activePreset.value
-  applyRunPresetTemplate()
+  void applyRunPresetTemplate()
   runDialogOpen.value = true
 }
 
-function openRetestForAudit(row: ShortSwingAuditedEntry) {
+async function openRetestForAudit(row: ShortSwingAuditedEntry) {
   auditDetailOpen.value = false
   const tpl = row.retest_template
   if (tpl) {
+    loadingRunPreset.value = false
+    runPresetLoadFailed.value = false
     runForm.base_preset = tpl.base_preset
     runForm.timeframe = tpl.timeframe
     runForm.risk_fraction = tpl.risk_fraction
@@ -2001,7 +2023,7 @@ function openRetestForAudit(row: ShortSwingAuditedEntry) {
     runForm.pyramid_lock_be_offset = tpl.pyramid_lock_be_offset
   } else {
     runForm.base_preset = activePreset.value
-    applyRunPresetTemplate()
+    await applyRunPresetTemplate()
   }
   runForm.start_date = '20250101'
   runForm.end_date = '20261207'
@@ -2011,17 +2033,30 @@ function openRetestForAudit(row: ShortSwingAuditedEntry) {
   runDialogOpen.value = true
 }
 
-function applyRunPresetTemplate() {
-  const cfg = overview.value?.config
-  if (cfg && cfg.preset_id === runForm.base_preset) {
+async function applyRunPresetTemplate() {
+  const presetId = runForm.base_preset
+  loadingRunPreset.value = true
+  runPresetLoadFailed.value = false
+  try {
+    const current = overview.value?.config
+    const cfg = current?.preset_id === presetId ? current : await api.shortSwingConfig(presetId)
+    if (runForm.base_preset !== presetId) return
     runForm.timeframe = cfg.timeframe
     runForm.research_leverage = cfg.short_swing.research_leverage
     runForm.risk_fraction = cfg.short_swing.risk_fraction
     runForm.min_vol_ratio = cfg.short_swing.min_vol_ratio
     runForm.pyramid_max_adds = cfg.short_swing.pyramid_max_adds
     runForm.pyramid_arm_atr = cfg.short_swing.pyramid_max_adds > 0 ? cfg.short_swing.pyramid_arm_atr : 0
+    runForm.pyramid_size_mult = cfg.short_swing.pyramid_size_mult
     runForm.pyramid_lock_be_offset = cfg.short_swing.pyramid_lock_be_offset
     runForm.name = `${cfg.name} · 在线复核`
+  } catch (err: any) {
+    if (runForm.base_preset === presetId) {
+      runPresetLoadFailed.value = true
+      ElMessage.error(err?.message || '加载回测预设失败')
+    }
+  } finally {
+    if (runForm.base_preset === presetId) loadingRunPreset.value = false
   }
 }
 

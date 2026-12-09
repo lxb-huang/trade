@@ -205,7 +205,7 @@ const allNavItems: { key: string; label: string; icon: any; permission: string; 
   { key: 'settings', label: '引擎控制与配置', icon: Setting, permission: 'settings:view' },
   { key: 'logs', label: '实时运行日志', icon: Document, permission: 'logs:view' },
   { key: 'users', label: '用户与权限管理', icon: UserFilled, permission: 'users:view' },
-  { key: 'short_swing', label: '短线波段控制台', icon: Lightning, permission: 'short_swing:view', badge: 'V3' },
+  { key: 'short_swing', label: '短线波段控制台', icon: Lightning, permission: 'short_swing:view', badge: 'V3 / V4' },
 ]
 
 const visibleNavItems = computed(() =>

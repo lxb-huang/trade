@@ -51,6 +51,7 @@ def _maybe_start_local_orderbook() -> subprocess.Popen | None:
         "cwd": str(ROOT),
         "stdout": log_file,
         "stderr": subprocess.STDOUT,
+        "env": {**os.environ, "ORDERBOOK_BIND": os.environ.get("ORDERBOOK_BIND") or "127.0.0.1:9100"},
     }
     if os.name == "nt":
         popen_kwargs["creationflags"] = (

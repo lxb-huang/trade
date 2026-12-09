@@ -31,6 +31,22 @@ cargo build --release --locked --lib
 | **V2 5m 全天候档** (`config.short-swing-5m.json`) | +1,690.17% | **+147.58%** | **+4,060.71%** (41,607 USDT) | **+2,561.54%** (26,615 USDT) | 1,554 笔 / 42.6h | 61.01% (56.20%) / 1.43 | +148% / +142% / +118% / +36% / +11% / +110% |
 | **V2 15m 纯双层档** (`config.short-swing-15m.json`) | +2,824.89% | +20.04% | **+3,092.88%** (31,929 USDT) | **+2,014.07%** (21,141 USDT) | 1,395 笔 / 42.2h | 62.77% (54.73%) / 1.26 | +85% / +168% / +189% / +103% / +2% / +8% |
 
+### 双线两次加仓研究配置（30m，5 倍逐仓）
+
+显式选择 `user_data/config.short-swing-two-adds-5x.json` 可对 BTC、ETH、SOL 的 USDT 逐仓永续合约运行回测或模拟盘。开多时，BTC 的 30 分钟收盘价须高于 72 小时前。SOL 开多和开空还分别要求最近已完成的小时 K 线收盘价高于和低于 480 小时前。各币种开空均要求小时对数收益率的 72 小时标准差与 480 小时标准差之比至少为 `0.80`。
+
+首仓浮盈达到 `1.5 ATR` 后可提前把止损移至开仓价。价格相对最近一笔入场顺势移动 `4 ATR` 时评估加仓，最多两次。两个距离都以首次入场信号的 ATR 为基准。
+
+回测需要每个合约的 `1h` 永续成交 K 线，并使用既有的 30 分钟信号、5 分钟撮合和资金费数据。以下命令使用归档数据，从 2021-01-01 00:00 UTC 回测至 2026-12-08 08:00 UTC，结束时间不计入回测。
+
+```powershell
+.\.venv\Scripts\python.exe scripts/run_short_swing_backtest.py `
+    --config user_data/config.short-swing-two-adds-5x.json --preset config `
+    --datadir target/gate-short-swing-20261208 `
+    --gate-metadata target/gate-candle-turtle-metadata.json `
+    --scenarios full_2021_2026 --end 2026-12-08T08:00:00Z
+```
+
 ## 多币种波动率定仓海龟策略（P5）
 
 `user_data/strategies/RustTurtlePortfolioP5.py` 直接复用 Rust 原生 4 小时海龟突破与 20 周期 Wilder ATR（`rust_quant_turtle_signals`），相比旧版蜡烛图海龟策略做了四项核心升级：

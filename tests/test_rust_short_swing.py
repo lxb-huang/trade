@@ -102,6 +102,7 @@ class RustShortSwingTest(unittest.TestCase):
         for filename, expected_tf in (
             ("config.short-swing.json", "30m"),
             ("config.short-swing-v3-6x.json", "30m"),
+            ("config.short-swing-two-adds-5x.json", "30m"),
             ("config.short-swing-balanced.json", "30m"),
             ("config.short-swing-15m.json", "15m"),
             ("config.short-swing-5m.json", "5m"),
@@ -191,6 +192,90 @@ class RustShortSwingTest(unittest.TestCase):
         for hours in (-1, 300):
             with self.subTest(hours=hours), self.assertRaisesRegex(StrategyError, "Invalid Short Swing indicator"):
                 self._build_strategy({"short_swing": {**settings, "btc_long_momentum_hours": hours}})
+
+    def test_two_adds_hourly_entry_filters_use_only_completed_hours(self) -> None:
+        strategy = self._build_strategy({
+            "short_swing": {
+                **self.config["short_swing"],
+                "sol_trend_lookback_hours": 480,
+                "short_vol_ratio_min": 0.8,
+            },
+        })
+        self.assertFalse(self.strategy.informative_pairs())
+        self.assertEqual(
+            {(pair, timeframe) for pair, timeframe, *_ in strategy.informative_pairs()},
+            {(pair, "1h") for pair in PORTFOLIO_PAIRS},
+        )
+
+        boundary = pd.Timestamp("2026-04-01 00:00:00", tz="UTC")
+        frame = pd.DataFrame({
+            "date": pd.date_range(boundary, periods=2, freq="30min"),
+            "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "volume": 100.0,
+        })
+        # Last 72 hourly returns are flat before the new hour closes with a sharp loss.
+        closes = [90.0 + index % 2 for index in range(404)] + [100.0] * 77 + [40.0]
+        hourly = pd.DataFrame({
+            "date": pd.date_range(end=boundary, periods=len(closes), freq="h"),
+            "close": closes,
+        })
+        strategy.dp.get_pair_dataframe = Mock(return_value=hourly)
+        sol_metadata = {"pair": SOL}
+        sol = strategy.populate_indicators(frame.copy(), sol_metadata)
+        expected = {
+            "sol_long_trend_ok": [True, False],
+            "sol_short_trend_ok": [False, True],
+            "short_hourly_volatility_ok": [False, True],
+        }
+        self.assertEqual({column: sol[column].tolist() for column in expected}, expected)
+
+        strategy.dp.get_pair_dataframe.return_value = hourly.iloc[:-1]
+        prefix = strategy.populate_indicators(frame.iloc[:1].copy(), sol_metadata)
+        pd.testing.assert_frame_equal(prefix[list(expected)], sol.iloc[:1][list(expected)])
+
+        strategy.dp.get_pair_dataframe.return_value = hourly
+        eth_metadata = {"pair": ETH}
+        eth = strategy.populate_indicators(frame.copy(), eth_metadata)
+        for metadata, signals, expected_longs in ((sol_metadata, sol, [1, 0]), (eth_metadata, eth, [1, 1])):
+            with self.subTest(pair=metadata["pair"]):
+                signals = signals.assign(
+                    rust_enter_long=1, rust_enter_short=1, rust_atr=1.0, rust_stop_band=98.0,
+                    rust_exit_long=[0, 1], rust_exit_short=[1, 0],
+                )
+                out = strategy.populate_exit_trend(strategy.populate_entry_trend(signals, metadata), metadata)
+                self.assertEqual(out["enter_long"].tolist(), expected_longs)
+                self.assertEqual(out["enter_short"].tolist(), [0, 1])
+                self.assertEqual(out["rust_enter_long"].tolist(), [1, 1])
+                self.assertEqual(out["rust_enter_short"].tolist(), [1, 1])
+                self.assertEqual(out["exit_long"].tolist(), [0, 1])
+                self.assertEqual(out["exit_short"].tolist(), [1, 0])
+
+    def test_two_adds_requires_hourly_data_for_filtered_entries(self) -> None:
+        strategy = self._build_strategy({
+            "short_swing": {
+                **self.config["short_swing"],
+                "sol_trend_lookback_hours": 480,
+                "short_vol_ratio_min": 0.8,
+            },
+        })
+        frame = pd.DataFrame({
+            "date": pd.date_range("2026-04-01", periods=2, freq="30min", tz="UTC"),
+            "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "volume": 100.0,
+        })
+        strategy.dp.get_pair_dataframe = Mock(return_value=pd.DataFrame())
+        strategy.dp.runmode = RunMode.BACKTEST
+        with self.assertRaises(OperationalException):
+            strategy.populate_indicators(frame.copy(), {"pair": SOL})
+
+        strategy.config["runmode"] = strategy.dp.runmode = RunMode.DRY_RUN
+        for pair, expected_long in ((SOL, [0, 0]), (ETH, [1, 1])):
+            with self.subTest(pair=pair):
+                metadata = {"pair": pair}
+                signals = strategy.populate_indicators(frame.copy(), metadata).assign(
+                    rust_enter_long=1, rust_enter_short=1, rust_atr=1.0, rust_stop_band=98.0,
+                )
+                out = strategy.populate_entry_trend(signals, metadata)
+                self.assertEqual(out["enter_long"].tolist(), expected_long)
+                self.assertEqual(out["enter_short"].tolist(), [0, 0])
 
     def test_band_stop_and_fixed_atr_stop_volatility_sizing_and_compounding(self) -> None:
         # 默认 V2: risk=2.5% (25 USDT), max_notional=2.0x (2000 USDT => 5x stake=400 USDT)

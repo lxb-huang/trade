@@ -620,6 +620,7 @@ export const api = {
     request<{ ok: boolean; deleted_id: string }>(`/api/short-swing/backtests/runs/${encodeURIComponent(runId)}`, {
       method: 'DELETE',
     }),
+  shortSwingConfig: (preset: string) => request<ShortSwingConfigPayload>(`/api/short-swing/config/${encodeURIComponent(preset)}`),
   updateShortSwingConfig: (preset: string, payload: ShortSwingParamsPayload) =>
     request<{ ok: boolean; config: ShortSwingConfigPayload; note: string }>(
       `/api/short-swing/config/${encodeURIComponent(preset)}`,
@@ -664,6 +665,7 @@ export interface ShortSwingPresetSummary {
   audited_full_return_pct: number | null
   audited_full_final_usdt: number | null
   audited_oos_return_pct: number | null
+  audited_ex21_multiple: number | null
   audited_stress_return_pct: number | null
   audited_calmar: number | null
   audited_closed_dd_pct: number | null
@@ -694,6 +696,7 @@ export interface ShortSwingParamsPayload {
   pyramid_max_pair_notional_mult: number
   pyramid_lock_be_offset: number
   max_stop_liq_ratio: number
+  consensus_mode?: number
 }
 
 export interface ShortSwingConfigPayload {
@@ -800,6 +803,7 @@ export interface ShortSwingPortfolioPayload {
 export interface ShortSwingWindowReport {
   timeframe: string
   window_utc: [string, string]
+  window_utc_exact?: [string, string]
   fee_each_side: number
   starting_balance_usdt: number
   final_balance_usdt: number

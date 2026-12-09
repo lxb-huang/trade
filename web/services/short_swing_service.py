@@ -1,7 +1,7 @@
-"""多币种双层超级趋势短线波段策略（RustShortSwing V3 / V2）独立后台管理服务。
+"""短线波段策略（RustShortSwing V3 / V4）独立后台管理服务。
 
 完全独立于 P5 海龟策略服务，零改动原有 P5 配置、进程、数据库与报表。
-支持 5 套预设（V3 5x 主力千倍档 / V3 6x 极限千倍档 / V2 低回撤档 / V2 5m / V2 15m）的：
+支持 V3 5 倍、V3 6 倍和三速 V4 的：
 1. 只读 SQLite 模拟盘持仓与实时浮盈估值（含浮盈加仓次数与保本止损锁状态）；
 2. 多周期（5m / 15m / 30m）实时 K 线拉取 + 因果双层超级趋势 / EMA / ATR 波动率扩张指标计算；
 3. 2021–2026 审计回测报表聚合与异步原生 Freqtrade 在线回测；
@@ -56,7 +56,6 @@ PAIR_TO_CONTRACT = {p: f"{p.split('/')[0]}_USDT" for p in PAIRS}
 TF_SECONDS = {"5m": 300, "15m": 900, "30m": 1800}
 _DATE_RE = re.compile(r"^\d{8}$")
 
-# 5 套独立短线波段预设（完全隔离 P5 config.turtle-p5.json 及 public.trades）
 SHORT_SWING_PRESETS: dict[str, dict[str, Any]] = {
     "v3_5x": {
         "id": "v3_5x",
@@ -84,45 +83,26 @@ SHORT_SWING_PRESETS: dict[str, dict[str, Any]] = {
         "report_source": ("gate-20261208-v3", "30m_v3"),
         "default_timeframe": "30m",
     },
-    "v2_balanced": {
-        "id": "v2_balanced",
-        "name": "V2 30m 低回撤均衡档",
-        "short_name": "V2 · 低回撤",
-        "version": "V2",
-        "badge": "80.2x · 平仓回撤47.8%",
-        "description": "无浮盈加仓的稳健 5x 波段档，更低回撤、三币种开发与样本外全部正收益",
-        "config_file": "config.short-swing-balanced.json",
-        "log_file": "short-swing-v2-balanced.log",
-        "pg_schema": "ss_v2_balanced",
-        "report_source": ("gate-20261207-v2", "30m_balanced"),
+    "v4_5x": {
+        "id": "v4_5x",
+        "name": "V4 30m 5x 三速共识",
+        "short_name": "V4 · 三速共识",
+        "version": "V4",
+        "badge": "三速共识",
+        "description": "三条慢线投票确认方向，快线翻转触发入场，按同向持仓数衰减风险预算。",
+        "config_file": "config.short-swing-v4-convex-tuned.json",
+        "log_file": "short-swing-v4-5x.log",
+        "pg_schema": "ss_v4_5x",
+        "report_source": ("gate-20261208-v4", "v4_5x"),
         "default_timeframe": "30m",
     },
-    "v2_5m": {
-        "id": "v2_5m",
-        "name": "V2 5m 全天候档",
-        "short_name": "V2 · 5m 周期",
-        "version": "V2",
-        "badge": "41.6x · 熊市强",
-        "description": "5m 纯双层超级趋势 + ATR 扩张门控，2022 熊市 +142%、2026 +110%",
-        "config_file": "config.short-swing-5m.json",
-        "log_file": "short-swing-v2-5m.log",
-        "pg_schema": "ss_v2_5m",
-        "report_source": ("gate-20261207-v2", "5m"),
-        "default_timeframe": "5m",
-    },
-    "v2_15m": {
-        "id": "v2_15m",
-        "name": "V2 15m 纯双层档",
-        "short_name": "V2 · 15m 周期",
-        "version": "V2",
-        "badge": "31.9x · 6年全正",
-        "description": "15m 纯双层超级趋势 + 固定 ATR 止损，6 年全正",
-        "config_file": "config.short-swing-15m.json",
-        "log_file": "short-swing-v2-15m.log",
-        "pg_schema": "ss_v2_15m",
-        "report_source": ("gate-20261207-v2", "15m"),
-        "default_timeframe": "15m",
-    },
+}
+
+# Historical reports can still replay their saved V2 templates.
+ARCHIVED_BACKTEST_CONFIGS = {
+    "v2_balanced": "config.short-swing-balanced.json",
+    "v2_5m": "config.short-swing-5m.json",
+    "v2_15m": "config.short-swing-15m.json",
 }
 
 _ALLOWED_PG_SCHEMAS: frozenset[str] = frozenset(m["pg_schema"] for m in SHORT_SWING_PRESETS.values())
@@ -135,6 +115,10 @@ AUDITED_CATALOG: list[tuple[str, str, str, str, float, bool, str, str, dict[str,
     (
         "v3_6x", "V3 30m 6x 极限千倍档", "V3", "30m", 6.0, True, "gate-20261208-v3", "30m_v3",
         {"base_preset": "v3_6x", "timeframe": "30m", "risk_fraction": 0.025, "research_leverage": 6.0, "min_vol_ratio": 0.80, "pyramid_arm_atr": 4.0, "pyramid_max_adds": 1, "pyramid_size_mult": 1.0, "pyramid_lock_be_offset": 0.002},
+    ),
+    (
+        "v4_5x", "V4 30m 5x 三速共识", "V4", "30m", 5.0, True, "gate-20261208-v4", "v4_5x",
+        {"base_preset": "v4_5x", "timeframe": "30m", "risk_fraction": 0.025, "research_leverage": 5.0, "min_vol_ratio": 0.80, "pyramid_arm_atr": 4.0, "pyramid_max_adds": 1, "pyramid_size_mult": 0.85, "pyramid_lock_be_offset": 0.0045},
     ),
     (
         "v2_30m", "V2 30m 极限收益档", "V2", "30m", 5.0, False, "gate-20261207-v2", "30m",
@@ -200,15 +184,18 @@ def _get_preset_meta(preset_id: str) -> dict[str, Any]:
     return meta
 
 
-def _config_path(preset_id: str) -> pathlib.Path:
-    meta = _get_preset_meta(preset_id)
-    primary = DATA_DIR / meta["config_file"]
+def _resolve_config_file(config_file: str) -> pathlib.Path:
+    primary = DATA_DIR / config_file
     if primary.exists():
         return primary
-    bundled = ROOT / "user_data" / meta["config_file"]
+    bundled = ROOT / "user_data" / config_file
     if bundled.exists():
         return bundled
     return primary
+
+
+def _config_path(preset_id: str) -> pathlib.Path:
+    return _resolve_config_file(_get_preset_meta(preset_id)["config_file"])
 
 
 def _writable_config_path(preset_id: str) -> pathlib.Path:
@@ -398,7 +385,7 @@ def _ensure_short_swing_db_ready(db_url: str | None = None) -> tuple[Engine, boo
 
 
 def _seed_audited_baselines_to_db(eng: Engine, is_pg: bool, overwrite: bool = False) -> int:
-    """幂等写入 V3/V2/V1 官方审计基线及历史 custom_runs.json 至数据库表 short_swing_backtest_runs。"""
+    """幂等写入审计基线及历史 custom_runs.json 至数据库表 short_swing_backtest_runs。"""
     cast = "CAST(:val AS JSONB)" if is_pg else ":val"
     def _j(name: str) -> str:
         return f"CAST(:{name} AS JSONB)" if is_pg else f":{name}"
@@ -456,6 +443,7 @@ def _seed_audited_baselines_to_db(eng: Engine, is_pg: bool, overwrite: bool = Fa
             if not payload:
                 continue
             full = payload.get("full_2021_2026") or {}
+            window = full.get("window_utc") or ("2021-01-01", "2026-12-07")
             conn.execute(
                 insert_sql,
                 {
@@ -467,7 +455,7 @@ def _seed_audited_baselines_to_db(eng: Engine, is_pg: bool, overwrite: bool = Fa
                     "timeframe": tf,
                     "leverage": float(lev),
                     "pyramid_enabled": bool(pyr),
-                    "timerange": "20210101-20261207",
+                    "timerange": "-".join(day.replace("-", "") for day in window),
                     "fee": float(full.get("fee_each_side", 0.00075)),
                     "starting_balance": float(full.get("starting_balance_usdt", 1000.0)),
                     "status": "completed",
@@ -553,7 +541,7 @@ def _seed_audited_baselines_to_db(eng: Engine, is_pg: bool, overwrite: bool = Fa
 
 
 def _seed_configs_to_db(eng: Engine, is_pg: bool, overwrite: bool = False) -> int:
-    """将 5 套短线波段配置同步至 short_swing_configs 表。"""
+    """将后台启用的短线波段配置同步至 short_swing_configs 表。"""
     cfg_expr = "CAST(:config_json AS JSONB)" if is_pg else ":config_json"
     conflict = (
         "ON CONFLICT (preset_id) DO UPDATE SET "
@@ -741,11 +729,14 @@ def update_short_swing_params(
     raw = json.loads(path.read_text(encoding="utf-8"))
     dumped = params.model_dump()
     tf = dumped.pop("timeframe")
+    settings = {**raw.get("short_swing", {}), **dumped}
+    if settings.get("consensus_mode") == 1 and settings["slow_mult"] * 0.75 < settings["fast_mult"]:
+        raise ValueError("三速共识要求最窄慢线的倍数不小于快线倍数。")
     # 硬性安全锁：后台严禁关闭 dry_run 或切到其他策略
     raw["dry_run"] = True
     raw["strategy"] = "RustShortSwing"
     raw["timeframe"] = tf
-    raw["short_swing"] = dumped
+    raw["short_swing"] = settings
     path.write_text(json.dumps(raw, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     _sync_single_config_to_db(preset_id, raw, updated_by=updated_by)
     return read_short_swing_config(preset_id)
@@ -1568,6 +1559,7 @@ def get_short_swing_storage_inventory() -> dict[str, Any]:
 
     audit_specs = [
         ("v3_audit", "V3 完整审计报告（5x 1,006.2x & 6x 1,081.2x）", "V3", _resolve_report_file("gate-20261208-v3")),
+        ("v4_audit", "V4 三速共识审计报告", "V4", _resolve_report_file("gate-20261208-v4")),
         ("v2_audit", "V2 对照审计报告（均衡 / 5m / 15m / 30m）", "V2", _resolve_report_file("gate-20261207-v2")),
         ("v1_audit", "V1 原始双层超级趋势基线报告", "V1", _resolve_report_file("gate-20261207")),
         ("custom_runs", "后台自定义在线回测历史档案", "CUSTOM", CUSTOM_RUNS_FILE),
@@ -1666,6 +1658,7 @@ def get_short_swing_overview(preset_id: str, market_by_pair: dict[str, dict[str,
         full = (parch or {}).get("full_2021_2026") or {}
         oos = (parch or {}).get("holdout_2025_2026") or {}
         stress = (parch or {}).get("full_2021_2026_stress") or {}
+        ex21 = (parch or {}).get("ex21_2022_2026")
         prows, _, _ = _read_preset_ledger(pid, pcfg)
         open_cnt = sum(1 for r in prows if r.get("is_open"))
         presets_summary.append({
@@ -1683,6 +1676,7 @@ def get_short_swing_overview(preset_id: str, market_by_pair: dict[str, dict[str,
             "audited_full_return_pct": round(float(full.get("net_return_pct", 0.0)), 2) if full else None,
             "audited_full_final_usdt": round(float(full.get("final_balance_usdt", 0.0)), 2) if full else None,
             "audited_oos_return_pct": round(float(oos.get("net_return_pct", 0.0)), 2) if oos else None,
+            "audited_ex21_multiple": float(ex21["final_balance_usdt"]) / float(ex21["starting_balance_usdt"]) if ex21 else None,
             "audited_stress_return_pct": round(float(stress.get("net_return_pct", 0.0)), 2) if stress else None,
             "audited_calmar": round(float(full.get("calmar_ratio", 0.0)), 2) if full else None,
             "audited_closed_dd_pct": round(float(full.get("closed_drawdown_pct", 0.0)), 2) if full else None,
@@ -1867,6 +1861,13 @@ def get_short_swing_chart(
     atr_long = _calc_wilder_atr_arr(highs, lows, closes, atr_long_p) if atr_long_p > 0 else np.zeros(n)
     f_dir, f_band = _calc_supertrend_arr(highs, lows, closes, atr, fast_m, min(atr_p + 1, max(n - 1, 0)))
     s_dir, s_band = _calc_supertrend_arr(highs, lows, closes, atr, slow_m, min(atr_p + 1, max(n - 1, 0)))
+    slow_vote = s_dir
+    if ss.get("consensus_mode") == 1:
+        trend_start = min(atr_p + 1, max(n - 1, 0))
+        narrow, _ = _calc_supertrend_arr(highs, lows, closes, atr, slow_m * 0.75, trend_start)
+        wide, _ = _calc_supertrend_arr(highs, lows, closes, atr, slow_m * 1.25, trend_start)
+        slow_vote = narrow + s_dir + wide
+    fast_reentry_only = bool(ss.get("fast_reentry_only"))
     ema_f = _calc_ema_arr(closes, ema_f_p) if ema_f_p > 0 else np.zeros(n)
     ema_s = _calc_ema_arr(closes, ema_s_p) if ema_s_p > 0 else np.zeros(n)
 
@@ -1903,8 +1904,8 @@ def get_short_swing_chart(
             vr_ok = True
             if atr_long_p > 0 and min_vr > 0:
                 vr_ok = atr_long[i] > 0 and (atr[i] / atr_long[i]) >= min_vr
-            exit_l = s_dir[i] == -1 and s_dir[i - 1] == 1
-            exit_s = s_dir[i] == 1 and s_dir[i - 1] == -1
+            exit_l = slow_vote[i] < 0 <= slow_vote[i - 1]
+            exit_s = slow_vote[i] > 0 >= slow_vote[i - 1]
             if exit_l:
                 markers.append({"time": t_val, "position": "aboveBar", "color": "#f59e0b", "shape": "circle", "text": "平多"})
             if exit_s:
@@ -1912,13 +1913,13 @@ def get_short_swing_chart(
             if vr_ok:
                 flip_up = f_dir[i] == 1 and f_dir[i - 1] == -1
                 flip_dn = f_dir[i] == -1 and f_dir[i - 1] == 1
-                s_up = s_dir[i] == 1 and s_dir[i - 1] == -1 and f_dir[i] == 1
-                s_dn = s_dir[i] == -1 and s_dir[i - 1] == 1 and f_dir[i] == -1
+                s_up = not fast_reentry_only and exit_s and f_dir[i] == 1
+                s_dn = not fast_reentry_only and exit_l and f_dir[i] == -1
                 ok_l = ema_f_p == 0 or ema_f[i] > ema_s[i]
                 ok_s = ema_f_p == 0 or ema_f[i] < ema_s[i]
-                if ((flip_up and s_dir[i] == 1) or s_up) and ok_l:
+                if ((flip_up and slow_vote[i] > 0) or s_up) and ok_l:
                     markers.append({"time": t_val, "position": "belowBar", "color": "#10b981", "shape": "arrowUp", "text": "做多"})
-                elif ((flip_dn and s_dir[i] == -1) or s_dn) and ok_s:
+                elif ((flip_dn and slow_vote[i] < 0) or s_dn) and ok_s:
                     markers.append({"time": t_val, "position": "aboveBar", "color": "#f43f5e", "shape": "arrowDown", "text": "做空"})
 
     last_i = n - 1
@@ -1963,7 +1964,7 @@ def get_short_swing_chart(
             "vol_ratio": round(last_vr, 3),
             "vol_gate_open": vol_gate_open,
             "fast_dir": int(f_dir[last_i]),
-            "slow_dir": int(s_dir[last_i]),
+            "slow_dir": int(np.sign(slow_vote[last_i])),
             "fast_band": round(float(f_band[last_i]), 6),
             "slow_band": round(float(s_band[last_i]), 6),
             "ema_fast": round(float(ema_f[last_i]), 6) if ema_f_p > 0 else None,
@@ -2198,9 +2199,23 @@ class ShortSwingBacktestRunRequest(BaseModel):
     pyramid_lock_be_offset: float = Field(default=0.002, ge=0.0, le=0.04)
     notes: str = Field(default="", max_length=300)
 
+    @model_validator(mode="before")
+    @classmethod
+    def use_v4_preset_defaults(cls, data: Any) -> Any:
+        if isinstance(data, dict) and data.get("base_preset") == "v4_5x":
+            cfg = read_short_swing_config("v4_5x")
+            settings = cfg["short_swing"]
+            defaults = {name: settings[name] for name in (
+                "risk_fraction", "research_leverage", "min_vol_ratio", "pyramid_arm_atr",
+                "pyramid_max_adds", "pyramid_size_mult", "pyramid_lock_be_offset",
+            )}
+            return {**defaults, "timeframe": cfg["timeframe"], "fee": cfg["fee"], **data}
+        return data
+
     @model_validator(mode="after")
     def validate_fields(self) -> "ShortSwingBacktestRunRequest":
-        _get_preset_meta(self.base_preset)
+        if self.base_preset not in ARCHIVED_BACKTEST_CONFIGS:
+            _get_preset_meta(self.base_preset)
         if self.timeframe not in TF_SECONDS:
             raise ValueError("周期仅支持 5m / 15m / 30m。")
         if not _DATE_RE.match(self.start_date) or not _DATE_RE.match(self.end_date):
@@ -2223,7 +2238,9 @@ def _execute_custom_backtest_thread(run_id: str, req: ShortSwingBacktestRunReque
     t0 = time.time()
     work_dir = pathlib.Path(tempfile.mkdtemp(prefix=f"ss_bt_{run_id}_"))
     try:
-        base_cfg = json.loads(_config_path(req.base_preset).read_text(encoding="utf-8"))
+        archived_file = ARCHIVED_BACKTEST_CONFIGS.get(req.base_preset)
+        config_path = _resolve_config_file(archived_file) if archived_file else _config_path(req.base_preset)
+        base_cfg = json.loads(config_path.read_text(encoding="utf-8"))
         base_cfg["dry_run"] = True
         base_cfg["strategy"] = "RustShortSwing"
         base_cfg["timeframe"] = req.timeframe
