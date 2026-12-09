@@ -30,13 +30,76 @@ else:
 ROOT = Path(__file__).resolve().parents[1]
 STRATEGY_NAME = "RustShortSwing"
 FULL_START = datetime(2021, 1, 1, 0, 0, tzinfo=UTC)
+EX21_START = datetime(2022, 1, 1, 0, 0, tzinfo=UTC)
 DEV_END = datetime(2025, 1, 1, 0, 0, tzinfo=UTC)
 FULL_END = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
 
 TIMEFRAME_SECONDS = {"5m": 300, "15m": 900, "30m": 1800}
 
-# 开发期 (2021-2024) 冻结的代表档位（V2 含 ATR 波动率扩张门控；V3 叠加浮盈金字塔加仓 + 保本止损锁）。
+# 开发期 (2021-2024) 冻结的代表档位（V2 含 ATR 波动率扩张门控；V3 叠加浮盈金字塔加仓；V4 升级三速共识 + 同向相关性衰减 + 费率免疫保本锁）。
 PRESETS: dict[str, dict] = {
+    "30m_v4_shield": {
+        "timeframe": "30m",
+        "short_swing": {
+            "atr_period": 20,
+            "fast_mult": 4.0,
+            "slow_mult": 8.0,
+            "ema_fast_period": 0,
+            "ema_slow_period": 0,
+            "atr_long_period": 80,
+            "min_vol_ratio": 0.80,
+            "stop_atr_multiplier": 4.6,
+            "min_stop_atr_multiplier": 0.8,
+            "use_band_stop": True,
+            "cooldown_candles": 2,
+            "portfolio_cap": 3,
+            "risk_fraction": 0.012,
+            "max_notional_fraction": 1.5,
+            "max_total_notional_fraction": 3.6,
+            "research_leverage": 4.0,
+            "compound_wallet": True,
+            "pyramid_arm_atr": 0.0,
+            "pyramid_max_adds": 0,
+            "pyramid_size_mult": 1.0,
+            "pyramid_max_pair_notional_mult": 1.5,
+            "pyramid_lock_be_offset": 0.0045,
+            "max_stop_liq_ratio": 0.60,
+            "consensus_mode": 1,
+            "fast_reentry_only": False,
+            "same_dir_risk_decay": 0.60,
+        },
+    },
+    "30m_v4_convex": {
+        "timeframe": "30m",
+        "short_swing": {
+            "atr_period": 20,
+            "fast_mult": 4.0,
+            "slow_mult": 8.0,
+            "ema_fast_period": 48,
+            "ema_slow_period": 192,
+            "atr_long_period": 80,
+            "min_vol_ratio": 0.80,
+            "stop_atr_multiplier": 4.6,
+            "min_stop_atr_multiplier": 0.8,
+            "use_band_stop": True,
+            "cooldown_candles": 2,
+            "portfolio_cap": 3,
+            "risk_fraction": 0.012,
+            "max_notional_fraction": 1.5,
+            "max_total_notional_fraction": 3.6,
+            "research_leverage": 4.0,
+            "compound_wallet": True,
+            "pyramid_arm_atr": 4.0,
+            "pyramid_max_adds": 1,
+            "pyramid_size_mult": 0.75,
+            "pyramid_max_pair_notional_mult": 1.5,
+            "pyramid_lock_be_offset": 0.0045,
+            "max_stop_liq_ratio": 0.60,
+            "consensus_mode": 1,
+            "fast_reentry_only": True,
+            "same_dir_risk_decay": 0.60,
+        },
+    },
     "30m_v3": {
         "timeframe": "30m",
         "short_swing": {
@@ -190,6 +253,17 @@ SCENARIOS = (
     ("full_2021_2026_stress", FULL_START, FULL_END, STRESS_FEE),
 )
 
+ALL_SCENARIOS = (
+    ("development_2021_2024", FULL_START, DEV_END, FEE),
+    ("dev_ex21_2022_2024", EX21_START, DEV_END, FEE),
+    ("holdout_2025_2026", DEV_END, FULL_END, FEE),
+    ("holdout_2025_2026_stress", DEV_END, FULL_END, STRESS_FEE),
+    ("ex21_2022_2026", EX21_START, FULL_END, FEE),
+    ("ex21_2022_2026_stress", EX21_START, FULL_END, STRESS_FEE),
+    ("full_2021_2026", FULL_START, FULL_END, FEE),
+    ("full_2021_2026_stress", FULL_START, FULL_END, STRESS_FEE),
+)
+
 
 def verify_swing_anchor(trade: dict, bar_ms: int) -> None:
     side = "short" if trade["is_short"] else "long"
@@ -197,12 +271,14 @@ def verify_swing_anchor(trade: dict, bar_ms: int) -> None:
     if not isinstance(anchor, str):
         raise ValueError("Position is missing Short Swing entry anchor")
     parts = anchor.split(":")
-    if len(parts) != 4:
+    if len(parts) not in (4, 5):
         raise ValueError(f"Invalid Short Swing entry anchor format: {anchor}")
-    tag, ts_str, atr_str, band_str = parts
+    tag, ts_str, atr_str, band_str = parts[:4]
+    strength_str = parts[4] if len(parts) == 5 else "1.0"
     ts = int(ts_str)
     atr = float(atr_str)
     band = float(band_str)
+    strength = float(strength_str)
     if (
         tag != f"swing_{side}"
         or ts * 1000 + bar_ms != trade["open_timestamp"]
@@ -211,6 +287,8 @@ def verify_swing_anchor(trade: dict, bar_ms: int) -> None:
         or atr <= 0
         or not math.isfinite(band)
         or band < 0
+        or not math.isfinite(strength)
+        or not (0.0 < strength <= 1.0)
     ):
         raise ValueError(f"Invalid Short Swing entry anchor values: {anchor}")
 
@@ -260,9 +338,9 @@ def run_backtest(
     log = output / "freqtrade.log"
     with log.open("wb") as stream:
         run_kwargs: dict = {"stdout": stream, "stderr": subprocess.STDOUT, "env": env}
-    if os.name == "nt":
-        run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    finished = subprocess.run(command, **run_kwargs)
+        if os.name == "nt":
+            run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        finished = subprocess.run(command, **run_kwargs)
     log_text = log.read_text(encoding="utf-8", errors="replace")
     reports = list(output.glob("backtest-result-*.zip"))
     if finished.returncode or len(reports) != 1:
@@ -407,6 +485,7 @@ def summarize_short_swing(
         "timeframe": timeframe,
         "timeframe_detail": expected_detail,
         "window_utc": [start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d")],
+        "window_utc_exact": [start.isoformat(), end.isoformat()],
         "fee_each_side": fee,
         "starting_balance_usdt": wallet,
         "final_balance_usdt": stats["final_balance"],
@@ -455,6 +534,7 @@ def run_preset(
     metadata: Path | None,
     scenarios_filter: set[str] | None,
     reuse_existing: bool = False,
+    full_end: datetime = FULL_END,
 ) -> dict:
     cfg = json.loads(json.dumps(base_config_data))
     if preset_name in PRESETS:
@@ -471,11 +551,13 @@ def run_preset(
 
     summary: dict[str, dict] = {}
     lines: list[str] = [f"=== {STRATEGY_NAME} [{preset_name}] timeframe={timeframe} ==="]
-    for scen_name, start, end, fee in SCENARIOS:
+    scenario_list = ALL_SCENARIOS if scenarios_filter is not None else SCENARIOS
+    for scen_name, start, default_end, fee in scenario_list:
         if scenarios_filter and scen_name not in scenarios_filter:
             continue
+        end = full_end if default_end == FULL_END else default_end
         print(
-            f"[{preset_name}] {scen_name} {start.strftime('%Y-%m-%d')}..{end.strftime('%Y-%m-%d')} UTC | fee {fee:.3%}",
+            f"[{preset_name}] {scen_name} {start:%Y-%m-%d %H:%M}..{end:%Y-%m-%d %H:%M} UTC | fee {fee:.3%}",
             flush=True,
         )
         zip_path = run_backtest(
@@ -506,9 +588,15 @@ def main() -> int:
     parser.add_argument("--config", type=Path, default=ROOT / "user_data" / "config.short-swing.json")
     parser.add_argument("--datadir", type=Path, default=ROOT / "user_data" / "data" / "gate-short-swing")
     parser.add_argument("--gate-metadata", type=Path, default=ROOT / "target" / "gate-candle-turtle-metadata.json")
-    parser.add_argument("--preset", choices=("config", "5m", "15m", "30m", "30m_balanced", "30m_v3", "30m_v3_5x", "all"), default="config")
+    parser.add_argument(
+        "--preset",
+        choices=("config", "5m", "15m", "30m", "30m_balanced", "30m_v3", "30m_v3_5x", "30m_v4_shield", "30m_v4_convex", "v4", "all"),
+        default="config",
+    )
     parser.add_argument("--scenarios", nargs="*", default=None, help="可选过滤场景名")
+    parser.add_argument("--all-scenarios", action="store_true", help="运行全部 8 个含剔除 2021 与双压测的场景")
     parser.add_argument("--reuse-existing", action="store_true", help="复用已有回测 ZIP 报表")
+    parser.add_argument("--end", type=datetime.fromisoformat, default=None, metavar="ISO8601", help="全段和验证场景的排他结束时间，须指定时区并对齐 UTC 整点")
     parser.add_argument("--output", type=Path, default=None)
     args = parser.parse_args()
 
@@ -516,6 +604,15 @@ def main() -> int:
     datadir = args.datadir.resolve(strict=True)
     metadata = args.gate_metadata.resolve(strict=True) if args.gate_metadata else None
     base_cfg = json.loads(config.read_text(encoding="utf-8"))
+    full_end = FULL_END
+    if args.end is not None:
+        if args.end.utcoffset() is None:
+            parser.error("--end requires an explicit timezone, for example 2026-12-08T08:00:00Z")
+        full_end = args.end.astimezone(UTC)
+        if full_end <= DEV_END or full_end.timestamp() % 3600 != 0:
+            parser.error("--end must be on a UTC hour after the development window")
+        if args.reuse_existing:
+            parser.error("--reuse-existing cannot be combined with --end")
 
     default_library = ROOT / "target" / "release" / LIBRARY_NAMES[sys.platform]
     library = Path(os.environ.get("RUST_QUANT_LIB", default_library)).resolve(strict=True)
@@ -523,19 +620,47 @@ def main() -> int:
 
     output = (args.output or ROOT / "target" / "short-swing-backtest" / datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")).resolve()
     output.mkdir(parents=True, exist_ok=True)
-    scen_filter = set(args.scenarios) if args.scenarios else None
+    scen_filter = (
+        {name for name, *_ in ALL_SCENARIOS}
+        if args.all_scenarios
+        else (set(args.scenarios) if args.scenarios else None)
+    )
 
-    targets = ["30m", "15m", "5m"] if args.preset == "all" else [args.preset]
+    if args.preset == "all":
+        targets = ["30m", "15m", "5m"]
+    elif args.preset == "v4":
+        targets = ["30m_v4_shield", "30m_v4_convex"]
+    else:
+        targets = [args.preset]
+    if args.end is not None and any(
+        end == FULL_END and (scen_filter is None or name in scen_filter)
+        for name, _, end, _ in ALL_SCENARIOS
+    ):
+        from pyarrow import feather
+
+        timeframes = {PRESETS[target]["timeframe"] if target in PRESETS else base_cfg["timeframe"] for target in targets}
+        required_candles = {f"{timeframe}-futures": TIMEFRAME_SECONDS[timeframe] for timeframe in timeframes | {"5m"}}
+        required_candles["1h-mark"] = 3600
+        for pair in PAIRS:
+            prefix = pair.replace("/", "_").replace(":", "_")
+            for suffix, seconds in required_candles.items():
+                path = datadir / "futures" / f"{prefix}-{suffix}.feather"
+                dates = feather.read_table(path, columns=["date"]).column("date")
+                if not len(dates) or dates[-1].as_py() < full_end - timedelta(seconds=seconds):
+                    raise ValueError(f"{path} does not cover the requested end {full_end.isoformat()}")
     all_summary: dict[str, dict] = {}
     for target in targets:
         all_summary[target] = run_preset(
-            target, base_cfg, datadir, output, env, metadata, scen_filter, reuse_existing=args.reuse_existing
+            target, base_cfg, datadir, output, env, metadata, scen_filter,
+            reuse_existing=args.reuse_existing, full_end=full_end,
         )
 
     write_json(output / "manifest.json", {
         "strategy": STRATEGY_NAME,
         "presets": targets,
         "gate_metadata": str(metadata) if metadata else None,
+        "datadir": str(datadir),
+        "full_end_utc_exclusive": full_end.isoformat(),
         "packages": {name: version(name) for name in ("freqtrade", "ccxt", "pandas", "pyarrow")},
         "inputs_sha256": {
             str(p): sha256(p)

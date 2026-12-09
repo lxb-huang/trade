@@ -148,6 +148,50 @@ class RustShortSwingTest(unittest.TestCase):
             self.assertGreater(anchor[1], 0.0)
             self.assertGreater(anchor[2], 0.0)
 
+    def test_btc_long_momentum_uses_exact_closed_candle_times(self) -> None:
+        settings = {**self.config["short_swing"], "btc_long_momentum_hours": 72}
+        strategy = self._build_strategy({"short_swing": settings})
+        dates = pd.date_range("2026-04-01", periods=5, freq="30min", tz="UTC")
+        lagged = dates - timedelta(hours=72)
+        frame = pd.DataFrame({
+            "date": dates, "open": 100.0, "high": 101.0, "low": 99.0,
+            "close": 100.0, "volume": 100.0,
+        })
+        btc = pd.DataFrame({
+            "date": [*lagged[[0, 1, 2, 4]], *dates[:4], dates[-1] + timedelta(minutes=30)],
+            "close": [120.0, 120.0, 110.0, 100.0, 130.0, 115.0, 110.0, 200.0, 300.0],
+        })
+        strategy.dp.get_pair_dataframe = Mock(return_value=btc)
+        metadata = {"pair": ETH}
+
+        signals = strategy.populate_indicators(frame.copy(), metadata)
+        strategy.dp.get_pair_dataframe.assert_called_once_with(BTC, "30m")
+        self.assertEqual(signals["btc_long_momentum_ok"].tolist(), [True, False, False, False, False])
+        strategy.dp.get_pair_dataframe.return_value = btc.loc[btc["date"].le(dates[1])]
+        prefix = strategy.populate_indicators(frame.iloc[:2].copy(), metadata)
+        self.assertEqual(prefix["btc_long_momentum_ok"].tolist(), [True, False])
+
+        signals["rust_enter_long"] = 1
+        signals["rust_enter_short"] = [0, 1, 0, 0, 0]
+        signals["rust_exit_long"] = [0, 1, 0, 0, 0]
+        signals["rust_atr"] = 1.0
+        signals["rust_stop_band"] = 98.0
+        out = strategy.populate_exit_trend(strategy.populate_entry_trend(signals.copy(), metadata), metadata)
+        self.assertEqual(out["enter_long"].tolist(), [1, 0, 0, 0, 0])
+        self.assertEqual(out["enter_short"].tolist(), [0, 1, 0, 0, 0])
+        self.assertEqual(out["exit_long"].tolist(), [0, 1, 0, 0, 0])
+
+        legacy = self.strategy.populate_indicators(frame.copy(), metadata)
+        self.assertNotIn("btc_long_momentum_ok", legacy.columns)
+        legacy["rust_enter_long"] = 1
+        self.assertEqual(self.strategy.populate_entry_trend(legacy, metadata)["enter_long"].tolist(), [1] * 5)
+
+    def test_btc_long_momentum_lookback_must_fit_startup_window(self) -> None:
+        settings = self.config["short_swing"]
+        for hours in (-1, 300):
+            with self.subTest(hours=hours), self.assertRaisesRegex(StrategyError, "Invalid Short Swing indicator"):
+                self._build_strategy({"short_swing": {**settings, "btc_long_momentum_hours": hours}})
+
     def test_band_stop_and_fixed_atr_stop_volatility_sizing_and_compounding(self) -> None:
         # 默认 V2: risk=2.5% (25 USDT), max_notional=2.0x (2000 USDT => 5x stake=400 USDT)
         # ATR=1.0, band=97.5 => band_dist=2.5 (< 4.6*1.0), notional=25/0.025=1000 => 5x stake=200 USDT
@@ -237,6 +281,59 @@ class RustShortSwingTest(unittest.TestCase):
         trade.stake_amount = 120.0
         trade.date_entry_fill_utc = self.execution + timedelta(seconds=90)
         self.assertEqual(self.strategy.custom_exit(BTC, trade, self.execution, 100.0, 0.0), "swing_stale_fill")
+
+    def test_early_stop_uses_closed_candle_and_preserves_pyramid_lock(self) -> None:
+        strategy = self._build_strategy({
+            "short_swing": {**self.config["short_swing"], "early_stop_arm_atr": 1.5},
+        })
+        now = self.execution + timedelta(minutes=30)
+        for is_short, side, direction in ((False, "long", 1), (True, "short", -1)):
+            with self.subTest(side=side):
+                initial_stop = 100.0 - direction * 2.5
+                trade = SimpleNamespace(
+                    open_rate=100.0,
+                    enter_tag=self.tag(1.0, initial_stop, side),
+                    is_short=is_short,
+                    liquidation_price=100.0 - direction * 18.0,
+                    leverage=5.0,
+                    amount=6.0,
+                    stake_amount=120.0,
+                    stop_loss=initial_stop,
+                    has_open_position=True,
+                    nr_of_successful_entries=1,
+                    price_precision=0.01,
+                    precision_mode_price=TICK_SIZE,
+                    date_entry_fill_utc=self.execution,
+                )
+                df = pd.DataFrame({
+                    "date": [self.execution, now],
+                    "close": [100.0 + direction * 1.49, 100.0 + direction * 6.0],
+                })
+                strategy.dp.get_analyzed_dataframe = Mock(return_value=(df, None))
+                bound = df.loc[1, "close"]
+
+                self.assertIsNone(strategy.custom_stoploss(BTC, trade, now, bound, 0.30, False))
+                df.loc[0, "close"] = 100.0 + direction * 1.5
+                self.assertIsNone(strategy.custom_stoploss(BTC, trade, now + timedelta(minutes=5), bound, 0.30, False))
+                self.assertIsNone(strategy.custom_stoploss(BTC, trade, now, 100.0, 0.0, False))
+                self.assertIsNone(self.strategy.custom_stoploss(BTC, trade, now, bound, 0.30, False))
+
+                risk = strategy.custom_stoploss(BTC, trade, now, bound, 0.30, False)
+                self.assertIsNotNone(risk)
+                self.assertAlmostEqual(bound * (1.0 - direction * risk / trade.leverage), 100.0)
+                self.assertEqual(trade.stop_loss, initial_stop)
+                trade.stop_loss = 100.0
+                self.assertIsNone(strategy.custom_exit(BTC, trade, now, bound, 0.30))
+                self.assertIsNone(strategy.custom_stoploss(BTC, trade, now, bound, 0.30, False))
+
+                trade.nr_of_successful_entries = 2
+                trade.open_rate = 100.0 + direction * 2.0
+                trade.stake_amount = trade.amount * trade.open_rate / trade.leverage
+                risk = strategy.custom_stoploss(BTC, trade, now, bound, 0.30, True)
+                self.assertIsNotNone(risk)
+                trade.stop_loss = 102.21 if not is_short else 97.80
+                self.assertAlmostEqual(bound * (1.0 - direction * risk / trade.leverage), trade.stop_loss)
+                self.assertIsNone(strategy.custom_exit(BTC, trade, now, bound, 0.30))
 
     def test_v3_profit_funded_pyramid_and_breakeven_stop_lock(self) -> None:
         v3 = self._build_strategy({
@@ -340,6 +437,146 @@ class RustShortSwingTest(unittest.TestCase):
         self.assertAlmostEqual(round(installed_stop, 2), 102.46, places=2)
         trade.stop_loss = 102.46
         self.assertIsNone(v3.custom_exit(BTC, trade, self.execution, 104.5, 0.13))
+
+    def test_v4_three_speed_consensus_correlation_decay_and_fee_safe_pyramid(self) -> None:
+        v4_base = {
+            **self.config["short_swing"],
+            "atr_period": 10,
+            "fast_mult": 2.0,
+            "slow_mult": 4.0,
+            "ema_fast_period": 0,
+            "ema_slow_period": 0,
+            "atr_long_period": 30,
+            "min_vol_ratio": 0.70,
+            "stop_atr_multiplier": 2.3,
+            "risk_fraction": 0.012,
+            "max_notional_fraction": 1.5,
+            "max_total_notional_fraction": 3.6,
+            "research_leverage": 4.0,
+            "pyramid_arm_atr": 4.0,
+            "pyramid_max_adds": 1,
+            "pyramid_size_mult": 0.75,
+            "pyramid_max_pair_notional_mult": 1.5,
+            "pyramid_lock_be_offset": 0.0045,
+            "max_stop_liq_ratio": 0.60,
+            "consensus_mode": 1,
+            "fast_reentry_only": True,
+            "same_dir_risk_decay": 0.60,
+        }
+        v4 = self._build_strategy({"short_swing": v4_base})
+        self.assertEqual(v4.version(), "short-swing-4.0")
+
+        # 非法 V4 参数校验：三速模式下 0.75*slow < fast、非法 consensus_mode、超界衰减系数
+        with self.assertRaisesRegex(StrategyError, "Invalid Short Swing"):
+            self._build_strategy({"short_swing": {**v4_base, "fast_mult": 4.0, "slow_mult": 5.0}})
+        with self.assertRaisesRegex(StrategyError, "Invalid Short Swing"):
+            self._build_strategy({"short_swing": {**v4_base, "consensus_mode": 2}})
+        with self.assertRaisesRegex(StrategyError, "Invalid Short Swing"):
+            self._build_strategy({"short_swing": {**v4_base, "same_dir_risk_decay": 0.1}})
+
+        # 原生 Rust V4 FFI 信号与 5 段锚点（含 signal_strength）验证
+        rows = []
+        price = 100.0
+        for i in range(240):
+            if i <= 29:
+                delta = -0.4
+            elif i <= 64:
+                delta = 2.2
+            elif i <= 67:
+                delta = -3.5
+            elif i <= 115:
+                delta = 3.0
+            elif i <= 165:
+                delta = -2.8
+            elif i <= 168:
+                delta = 4.2
+            else:
+                delta = -3.0
+            o = price
+            c = max(price + delta, 20.0)
+            rows.append((o, max(o, c) + 0.4, max(min(o, c) - 0.4, 1.0), c, 100.0))
+            price = c
+        frame = pd.DataFrame(rows, columns=["open", "high", "low", "close", "volume"])
+        frame["date"] = pd.date_range("2026-01-01", periods=len(frame), freq="30min", tz="UTC")
+        metadata = {"pair": BTC}
+        out = v4.ft_advise_signals(v4.advise_indicators(frame.copy(), metadata), metadata)
+        self.assertGreater(int(out["enter_long"].sum()), 0)
+        self.assertGreater(int(out["enter_short"].sum()), 0)
+        first_long = out.loc[out["enter_long"] == 1].iloc[0]
+        anchor = _parse_swing_anchor(first_long["enter_tag"], "long")
+        self.assertIsNotNone(anchor)
+        self.assertIn(anchor[3], (0.75, 1.0))
+
+        # 同向相关性衰减 + 共识信号强度缩放验证
+        # risk=1.2% (12 USDT), stop_dist=2.0 (ATR=1.0, band=98.0 => 2%), notional=600 => 4x stake=150
+        tag_full = f"swing_long:{self.signal_time}:1.0:98.0:1"
+        tag_part = f"swing_long:{self.signal_time}:1.0:98.0:0.75"
+        stake_full = v4.custom_stake_amount(BTC, self.execution, 100.0, 200.0, 5.0, 990.0, 4.0, tag_full, "long")
+        stake_part = v4.custom_stake_amount(BTC, self.execution, 100.0, 200.0, 5.0, 990.0, 4.0, tag_part, "long")
+        self.assertAlmostEqual(stake_full, 150.0, places=6)
+        self.assertAlmostEqual(stake_part, 112.5, places=6)
+
+        # 已有 1 个同向多单时，第 2 个同向多单按 0.60 衰减（150 * 0.60 = 90），反向空单不受衰减（仍为 150）
+        self.reserve(BTC, stake=150.0, leverage=4.0, short=False)
+        stake_second_long = v4.custom_stake_amount(ETH, self.execution, 100.0, 200.0, 5.0, 990.0, 4.0, tag_full, "long")
+        self.assertAlmostEqual(stake_second_long, 90.0, places=6)
+        _, amt_second_long = v4._target_entry_size(ETH, 100.0, 1.0, 98.0, "long", 1.0)
+        self.assertTrue(
+            v4.confirm_trade_entry(ETH, "limit", amt_second_long, 100.0, "IOC", self.execution, tag_full, "long")
+        )
+        tag_short = f"swing_short:{self.signal_time}:1.0:102.0:1"
+        stake_opp_short = v4.custom_stake_amount(ETH, self.execution, 100.0, 200.0, 5.0, 990.0, 4.0, tag_short, "short")
+        self.assertAlmostEqual(stake_opp_short, 150.0, places=6)
+
+        # 已有 2 个同向多单时，第 3 个同向多单按 0.60^2 = 0.36 衰减（150 * 0.36 = 54）
+        self.reserve(ETH, stake=90.0, leverage=4.0, short=False)
+        stake_third_long = v4.custom_stake_amount(SOL, self.execution, 100.0, 200.0, 5.0, 990.0, 4.0, tag_full, "long")
+        self.assertAlmostEqual(stake_third_long, 54.0, places=6)
+
+        # 费率免疫 +0.45% 保本止损锁验证（排除自身，仅按另一个同向 ETH 持仓衰减 0.60）
+        bar_prev = self.execution - timedelta(minutes=30)
+        df = pd.DataFrame([
+            {"date": bar_prev, "volume": 100.0, "rust_atr": 1.0, "rust_stop_band": 102.5, "exit_long": 0, "exit_short": 0},
+        ])
+        v4.dp = SimpleNamespace(
+            market=v4.dp.market,
+            _exchange=self.gate,
+            get_analyzed_dataframe=lambda pair, tf: (df, None),
+        )
+        first_order = SimpleNamespace(
+            ft_order_side="buy", status="closed", ft_is_open=False, filled=6.0,
+            safe_amount_after_fee=6.0, safe_price=100.0,
+        )
+        trade = SimpleNamespace(
+            pair=BTC,
+            open_rate=100.0,
+            enter_tag=tag_full,
+            is_short=False,
+            entry_side="buy",
+            liquidation_price=80.0,
+            leverage=4.0,
+            amount=6.0,
+            stake_amount=150.0,
+            stop_loss=98.0,
+            has_open_position=True,
+            has_open_orders=False,
+            nr_of_successful_entries=1,
+            orders=[first_order],
+            price_precision=0.01,
+            precision_mode_price=TICK_SIZE,
+            date_entry_fill_utc=self.execution,
+        )
+        adj = v4.adjust_trade_position(trade, self.execution, 104.5, 0.18, 5.0, 500.0, 104.5, 104.5, 0.18, 0.18)
+        self.assertIsNotNone(adj)
+        add_stake, add_tag = adj
+        self.assertEqual(add_tag, "swing_long_pyramid_1")
+        # 1000 * 0.012 * 0.60 * 0.75 * (104.5 / 2.0) = 282.15 notional => 4x stake ≈ 70.54
+        self.assertAlmostEqual(add_stake, 70.54, delta=0.2)
+        # 加仓后锁定 +0.45% 费率免疫止损价
+        trade.nr_of_successful_entries = 2
+        trade.open_rate = 101.4
+        be_stop = v4._expected_trade_stop(trade, _parse_swing_anchor(tag_full, "long"), "long")
+        self.assertAlmostEqual(be_stop, round(101.4 * 1.0045, 2), places=2)
 
 
 if __name__ == "__main__":

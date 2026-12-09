@@ -4,13 +4,15 @@ use std::slice;
 
 use crate::application::evaluate_signals::{
     evaluate_candle_turtle_signals, evaluate_futures_signals, evaluate_short_swing_signals,
-    evaluate_signals, evaluate_turtle_signals, InvalidCandle,
+    evaluate_short_swing_v4_signals, evaluate_signals, evaluate_turtle_signals, InvalidCandle,
 };
 use crate::domain::{
     candle_turtle::{CandleTurtleSignal, ConfirmationMode},
     futures_strategy::{FuturesSignal, Side},
     market::{Candle, InvalidOhlcv},
-    short_swing::{ShortSwingConfig, ShortSwingSignal},
+    short_swing::{
+        ConsensusMode, ShortSwingConfig, ShortSwingSignal, ShortSwingV4Config, ShortSwingV4Signal,
+    },
     strategy::TradeSignal,
     turtle::{TurtlePeriods, TurtleSignal},
 };
@@ -168,6 +170,38 @@ impl From<ShortSwingSignal> for FfiShortSwingSignal {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
+struct FfiShortSwingV4Signal {
+    enter_long: u8,
+    exit_long: u8,
+    enter_short: u8,
+    exit_short: u8,
+    atr: f64,
+    stop_band: f64,
+    signal_strength: f64,
+}
+
+impl From<ShortSwingV4Signal> for FfiShortSwingV4Signal {
+    fn from(signal: ShortSwingV4Signal) -> Self {
+        let FfiFuturesSignal {
+            enter_long,
+            exit_long,
+            enter_short,
+            exit_short,
+        } = signal.direction.into();
+        Self {
+            enter_long,
+            exit_long,
+            enter_short,
+            exit_short,
+            atr: signal.atr.unwrap_or_default(),
+            stop_band: signal.stop_band.unwrap_or_default(),
+            signal_strength: signal.signal_strength,
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn rust_quant_abi_version() -> u32 {
     1
@@ -316,6 +350,60 @@ unsafe extern "C" fn rust_quant_short_swing_signals(
     unsafe {
         write_signal_batch(candles, len, output, |bars| {
             evaluate_short_swing_signals(bars.iter().copied().map(Candle::try_from), config)
+        })
+    }
+}
+
+/// 输出 V4 三速慢潮共识短线波段信号、Wilder ATR、快速止损轨道价和共识信号强度。
+/// `consensus_mode`: `0` = 单慢速（兼容 V2/V3），`1` = 三速共识投票（0.75/1.0/1.25×`slow_mult`）。
+/// `fast_reentry_only`: `0` = 全量入场，`1` = 仅顺潮回踩再启动。
+/// 无效策略参数返回 `3`，无效模式返回 `4`，其余返回码与现货/海龟入口一致。
+///
+/// # Safety
+///
+/// 指针约定与 `rust_quant_signals` 相同。输出使用 C 布局：四个方向字节后按 C ABI 对齐三个 `f64`。
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_quant_short_swing_v4_signals(
+    candles: *const FfiCandle,
+    len: usize,
+    atr_period: usize,
+    fast_mult: f64,
+    slow_mult: f64,
+    ema_fast_period: usize,
+    ema_slow_period: usize,
+    atr_long_period: usize,
+    min_vol_ratio: f64,
+    consensus_mode: u8,
+    fast_reentry_only: u8,
+    output: *mut FfiShortSwingV4Signal,
+) -> i32 {
+    let mode = match consensus_mode {
+        0 => ConsensusMode::SingleSlow,
+        1 => ConsensusMode::ThreeSpeed,
+        _ => return 4,
+    };
+    let fast_only = match fast_reentry_only {
+        0 => false,
+        1 => true,
+        _ => return 4,
+    };
+    let Some(base) = ShortSwingConfig::new(
+        atr_period,
+        fast_mult,
+        slow_mult,
+        ema_fast_period,
+        ema_slow_period,
+        atr_long_period,
+        min_vol_ratio,
+    ) else {
+        return 3;
+    };
+    let Some(config) = ShortSwingV4Config::new(base, mode, fast_only) else {
+        return 3;
+    };
+    unsafe {
+        write_signal_batch(candles, len, output, |bars| {
+            evaluate_short_swing_v4_signals(bars.iter().copied().map(Candle::try_from), config)
         })
     }
 }
@@ -680,5 +768,104 @@ mod tests {
             3
         );
         assert_eq!(output, unchanged);
+    }
+
+    #[test]
+    fn short_swing_v4_ffi_layout_parity_and_validation() {
+        assert_eq!(std::mem::offset_of!(FfiShortSwingV4Signal, atr), 8);
+        assert_eq!(std::mem::offset_of!(FfiShortSwingV4Signal, stop_band), 16);
+        assert_eq!(std::mem::offset_of!(FfiShortSwingV4Signal, signal_strength), 24);
+        assert_eq!(size_of::<FfiShortSwingV4Signal>(), 32);
+
+        let mut candles = Vec::new();
+        let mut price = 100.0_f64;
+        for i in 0..200 {
+            let delta = match i {
+                0..=29 => -0.6,
+                30..=64 => 2.2,
+                65..=67 => -3.5,
+                68..=115 => 3.0,
+                116..=165 => -2.8,
+                _ => 3.2,
+            };
+            let open = price;
+            let close = (price + delta).max(20.0);
+            candles.push(FfiCandle {
+                open,
+                high: open.max(close) + 0.4,
+                low: (open.min(close) - 0.4).max(1.0),
+                close,
+                volume: 100.0,
+            });
+            price = close;
+        }
+        let len = candles.len();
+        let mut legacy = vec![FfiShortSwingSignal::default(); len];
+        let mut v4_single = vec![FfiShortSwingV4Signal::default(); len];
+        let mut v4_three = vec![FfiShortSwingV4Signal::default(); len];
+
+        assert_eq!(
+            unsafe {
+                rust_quant_short_swing_signals(
+                    candles.as_ptr(), len, 10, 2.0, 4.0, 0, 0, 30, 0.70, legacy.as_mut_ptr(),
+                )
+            },
+            0
+        );
+        assert_eq!(
+            unsafe {
+                rust_quant_short_swing_v4_signals(
+                    candles.as_ptr(), len, 10, 2.0, 4.0, 0, 0, 30, 0.70, 0, 0, v4_single.as_mut_ptr(),
+                )
+            },
+            0
+        );
+        for (a, b) in legacy.iter().zip(&v4_single) {
+            assert_eq!(a.enter_long, b.enter_long);
+            assert_eq!(a.exit_long, b.exit_long);
+            assert_eq!(a.enter_short, b.enter_short);
+            assert_eq!(a.exit_short, b.exit_short);
+            assert_eq!(a.atr, b.atr);
+            assert_eq!(a.stop_band, b.stop_band);
+        }
+
+        assert_eq!(
+            unsafe {
+                rust_quant_short_swing_v4_signals(
+                    candles.as_ptr(), len, 10, 2.0, 4.0, 0, 0, 30, 0.70, 1, 1, v4_three.as_mut_ptr(),
+                )
+            },
+            0
+        );
+        assert!(v4_three.iter().any(|s| s.enter_long == 1 && (s.signal_strength == 0.75 || s.signal_strength == 1.0)));
+
+        let unchanged = v4_three.clone();
+        // 非法模式返回 4
+        assert_eq!(
+            unsafe {
+                rust_quant_short_swing_v4_signals(
+                    candles.as_ptr(), len, 10, 2.0, 4.0, 0, 0, 30, 0.70, 2, 0, v4_three.as_mut_ptr(),
+                )
+            },
+            4
+        );
+        assert_eq!(
+            unsafe {
+                rust_quant_short_swing_v4_signals(
+                    candles.as_ptr(), len, 10, 2.0, 4.0, 0, 0, 30, 0.70, 1, 2, v4_three.as_mut_ptr(),
+                )
+            },
+            4
+        );
+        // 三速模式下 0.75 * slow_mult < fast_mult 返回 3
+        assert_eq!(
+            unsafe {
+                rust_quant_short_swing_v4_signals(
+                    candles.as_ptr(), len, 10, 4.0, 5.0, 0, 0, 0, 0.0, 1, 0, v4_three.as_mut_ptr(),
+                )
+            },
+            3
+        );
+        assert_eq!(v4_three, unchanged);
     }
 }

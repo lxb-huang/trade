@@ -2,7 +2,10 @@ use crate::domain::{
     candle_turtle::{candle_turtle_signals, CandleTurtleSignal, ConfirmationMode},
     futures_strategy::{futures_signal_at, FuturesSignal},
     market::{Candle, InvalidOhlcv},
-    short_swing::{short_swing_signals, ShortSwingConfig, ShortSwingSignal},
+    short_swing::{
+        short_swing_signals, short_swing_v4_signals, ShortSwingConfig, ShortSwingSignal,
+        ShortSwingV4Config, ShortSwingV4Signal,
+    },
     strategy::{trend_signal_at, TradeSignal},
     turtle::{turtle_signals, TurtlePeriods, TurtleSignal},
 };
@@ -54,6 +57,14 @@ pub fn evaluate_short_swing_signals(
     config: ShortSwingConfig,
 ) -> Result<Vec<ShortSwingSignal>, InvalidCandle> {
     Ok(short_swing_signals(&checked_candles(input)?, config))
+}
+
+/// 校验整批 K 线后，计算 V4 三速慢潮共识短线波段进出场、Wilder ATR、快速止损带及信号共识强度。
+pub fn evaluate_short_swing_v4_signals(
+    input: impl IntoIterator<Item = Result<Candle, InvalidOhlcv>>,
+    config: ShortSwingV4Config,
+) -> Result<Vec<ShortSwingV4Signal>, InvalidCandle> {
+    Ok(short_swing_v4_signals(&checked_candles(input)?, config))
 }
 
 fn evaluate_batch<Signal>(

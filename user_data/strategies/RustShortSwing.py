@@ -57,7 +57,12 @@ SHORT_SWING_SETTINGS = {
     "pyramid_size_mult",
     "pyramid_max_pair_notional_mult",
     "pyramid_lock_be_offset",
+    "early_stop_arm_atr",
     "max_stop_liq_ratio",
+    "consensus_mode",
+    "fast_reentry_only",
+    "same_dir_risk_decay",
+    "btc_long_momentum_hours",
 }
 INT_SETTINGS = {
     "atr_period",
@@ -67,8 +72,10 @@ INT_SETTINGS = {
     "cooldown_candles",
     "portfolio_cap",
     "pyramid_max_adds",
+    "consensus_mode",
+    "btc_long_momentum_hours",
 }
-BOOL_SETTINGS = {"use_band_stop", "compound_wallet"}
+BOOL_SETTINGS = {"use_band_stop", "compound_wallet", "fast_reentry_only"}
 MAX_RISK_FRACTION = 0.05
 MIN_EQUITY_FLOOR = 100.0
 ENTRY_MAX_AGE = timedelta(seconds=60)
@@ -80,6 +87,15 @@ class _ShortSwingSignal(ctypes.Structure):
     _fields_ = [(field, ctypes.c_uint8) for field in SIGNAL_FIELDS] + [
         ("atr", ctypes.c_double),
         ("stop_band", ctypes.c_double),
+    ]
+
+
+class _ShortSwingV4Signal(ctypes.Structure):
+    # 与 Rust `FfiShortSwingV4Signal` (repr(C)) 内存布局严格一致：4 × u8 + 4B padding + 3 × f64。
+    _fields_ = [(field, ctypes.c_uint8) for field in SIGNAL_FIELDS] + [
+        ("atr", ctypes.c_double),
+        ("stop_band", ctypes.c_double),
+        ("signal_strength", ctypes.c_double),
     ]
 
 
@@ -124,6 +140,53 @@ class _ShortSwingSignalEngine(_SignalEngine):
         self._evaluate = evaluate_with_config
 
 
+class _ShortSwingV4SignalEngine(_SignalEngine):
+    def __init__(
+        self,
+        atr_period: int,
+        fast_mult: float,
+        slow_mult: float,
+        ema_fast_period: int,
+        ema_slow_period: int,
+        atr_long_period: int,
+        min_vol_ratio: float,
+        consensus_mode: int,
+        fast_reentry_only: bool,
+    ) -> None:
+        super().__init__("rust_quant_short_swing_v4_signals", _ShortSwingV4Signal)
+        native_evaluate = self._evaluate
+        native_evaluate.argtypes = [
+            ctypes.POINTER(_Candle),
+            ctypes.c_size_t,
+            ctypes.c_size_t,
+            ctypes.c_double,
+            ctypes.c_double,
+            ctypes.c_size_t,
+            ctypes.c_size_t,
+            ctypes.c_size_t,
+            ctypes.c_double,
+            ctypes.c_uint8,
+            ctypes.c_uint8,
+            ctypes.POINTER(_ShortSwingV4Signal),
+        ]
+        options = (
+            atr_period,
+            float(fast_mult),
+            float(slow_mult),
+            ema_fast_period,
+            ema_slow_period,
+            atr_long_period,
+            float(min_vol_ratio),
+            int(consensus_mode),
+            1 if fast_reentry_only else 0,
+        )
+
+        def evaluate_with_config(candles, length, output):
+            return native_evaluate(candles, length, *options, output)
+
+        self._evaluate = evaluate_with_config
+
+
 def _stop_safe_before_liquidation(stop: float, liquidation: float | None, side: str) -> bool:
     if liquidation is None or not (math.isfinite(stop) and math.isfinite(liquidation)):
         return False
@@ -132,17 +195,19 @@ def _stop_safe_before_liquidation(stop: float, liquidation: float | None, side: 
     return 0 <= liquidation < stop
 
 
-def _parse_swing_anchor(tag: str | None, side: str) -> tuple[int, float, float] | None:
+def _parse_swing_anchor(tag: str | None, side: str) -> tuple[int, float, float, float] | None:
     if not isinstance(tag, str) or side not in ("long", "short"):
         return None
     parts = tag.split(":")
-    if len(parts) != 4:
+    if len(parts) not in (4, 5):
         return None
-    label, raw_ts, raw_atr, raw_band = parts
+    label, raw_ts, raw_atr, raw_band = parts[:4]
+    raw_strength = parts[4] if len(parts) == 5 else "1.0"
     try:
         signal_ts = int(raw_ts)
         atr = float(raw_atr)
         stop_band = float(raw_band)
+        strength = float(raw_strength)
     except ValueError:
         return None
     if (
@@ -152,9 +217,11 @@ def _parse_swing_anchor(tag: str | None, side: str) -> tuple[int, float, float] 
         or atr <= 0
         or not math.isfinite(stop_band)
         or stop_band < 0
+        or not math.isfinite(strength)
+        or not (0.0 < strength <= 1.0)
     ):
         return None
-    return signal_ts, atr, stop_band
+    return signal_ts, atr, stop_band, strength
 
 
 class RustShortSwing(IStrategy):
@@ -191,7 +258,12 @@ class RustShortSwing(IStrategy):
     pyramid_size_mult = 1.0
     pyramid_max_pair_notional_mult = 1.75
     pyramid_lock_be_offset = 0.002
+    early_stop_arm_atr = 0.0
     max_stop_liq_ratio = 0.0
+    consensus_mode = 0
+    fast_reentry_only = False
+    same_dir_risk_decay = 1.0
+    btc_long_momentum_hours = 0
 
     minimal_roi = {}
     stoploss = -0.99
@@ -241,11 +313,23 @@ class RustShortSwing(IStrategy):
         return [{"method": "CooldownPeriod", "stop_duration_candles": self.cooldown_candles}]
 
     def version(self) -> str:
+        if self.consensus_mode != 0 or self.fast_reentry_only or self.same_dir_risk_decay < 1.0:
+            return "short-swing-4.0"
         return "short-swing-3.0"
 
     @cached_property
-    def _engine(self) -> _ShortSwingSignalEngine:
-        return _ShortSwingSignalEngine(
+    def _engine(self) -> _ShortSwingSignalEngine | _ShortSwingV4SignalEngine:
+        if self.consensus_mode == 0 and not self.fast_reentry_only:
+            return _ShortSwingSignalEngine(
+                self.atr_period,
+                self.fast_mult,
+                self.slow_mult,
+                self.ema_fast_period,
+                self.ema_slow_period,
+                self.atr_long_period,
+                self.min_vol_ratio,
+            )
+        return _ShortSwingV4SignalEngine(
             self.atr_period,
             self.fast_mult,
             self.slow_mult,
@@ -253,6 +337,8 @@ class RustShortSwing(IStrategy):
             self.ema_slow_period,
             self.atr_long_period,
             self.min_vol_ratio,
+            self.consensus_mode,
+            self.fast_reentry_only,
         )
 
     def bot_start(self, **kwargs) -> None:
@@ -300,6 +386,11 @@ class RustShortSwing(IStrategy):
             and math.isfinite(self.max_stop_liq_ratio)
             and 0.0 <= self.max_stop_liq_ratio < 0.90
         )
+        consensus_ok = self.consensus_mode in (0, 1) and (
+            self.consensus_mode == 0 or self.slow_mult * 0.75 >= self.fast_mult
+        )
+        decay_ok = math.isfinite(self.same_dir_risk_decay) and 0.2 <= self.same_dir_risk_decay <= 1.0
+        btc_momentum_bars = self.btc_long_momentum_hours * 60 // timeframe_to_minutes(self.timeframe)
         warmup_needed = max(self.atr_period + 5, self.ema_slow_period + 1, self.atr_long_period + 2)
         if (
             self.atr_period < 2
@@ -308,6 +399,10 @@ class RustShortSwing(IStrategy):
             or not ema_ok
             or not vol_ok
             or not pyramid_ok
+            or self.early_stop_arm_atr < 0.0
+            or not consensus_ok
+            or not decay_ok
+            or not 0 <= btc_momentum_bars < self.startup_candle_count
             or warmup_needed >= self.startup_candle_count
             or not (math.isfinite(self.stop_atr_multiplier) and self.stop_atr_multiplier > 0)
             or not (math.isfinite(self.min_stop_atr_multiplier) and 0 < self.min_stop_atr_multiplier <= self.stop_atr_multiplier)
@@ -371,6 +466,19 @@ class RustShortSwing(IStrategy):
         reserved = Trade.get_trades_proxy(is_open=True)
         return sum(float(trade.stake_amount) * float(trade.leverage) for trade in reserved)
 
+    def _same_dir_open_count(self, side: str, exclude_pair: str | None = None) -> int:
+        is_short = side == "short"
+        reserved = Trade.get_trades_proxy(is_open=True)
+        return sum(
+            1 for trade in reserved
+            if bool(trade.is_short) == is_short and (exclude_pair is None or trade.pair != exclude_pair)
+        )
+
+    def _corr_scale(self, side: str, exclude_pair: str | None = None) -> float:
+        if self.same_dir_risk_decay >= 1.0:
+            return 1.0
+        return self.same_dir_risk_decay ** self._same_dir_open_count(side, exclude_pair=exclude_pair)
+
     def _stop_distance(self, rate: float, atr: float, stop_band: float, side: str) -> float:
         max_dist = self.stop_atr_multiplier * atr
         if self.use_band_stop and math.isfinite(stop_band) and stop_band > 0:
@@ -388,7 +496,7 @@ class RustShortSwing(IStrategy):
             return avg_rate * (1.0 - self.pyramid_lock_be_offset)
         return avg_rate * (1.0 + self.pyramid_lock_be_offset)
 
-    def _expected_trade_stop(self, trade: Trade, anchor: tuple[int, float, float], side: str) -> float:
+    def _expected_trade_stop(self, trade: Trade, anchor: tuple[int, float, float, float], side: str) -> float:
         entries = getattr(trade, "nr_of_successful_entries", 1)
         if entries > 1 and self.position_adjustment_enable:
             return _round_stop_price(trade, self._pyramid_stop_price(trade.open_rate, side))
@@ -444,17 +552,22 @@ class RustShortSwing(IStrategy):
         return stake, amount
 
     def _target_entry_size(
-        self, pair: str, rate: float, atr: float, stop_band: float, side: str
+        self, pair: str, rate: float, atr: float, stop_band: float, side: str, signal_strength: float = 1.0
     ) -> tuple[float, float] | None:
         stop_dist = self._stop_distance(rate, atr, stop_band, side)
         if not math.isfinite(stop_dist) or stop_dist <= 0 or not math.isfinite(rate) or rate <= 0:
             return None
+        if not math.isfinite(signal_strength) or not (0.0 < signal_strength <= 1.0):
+            return None
         if self.max_stop_liq_ratio > 0.0 and (stop_dist / rate) >= self.max_stop_liq_ratio / self.research_leverage:
             return None
         ref_equity = self._reference_equity()
+        corr_mult = self._corr_scale(side)
+        eff_risk = self.risk_fraction * corr_mult * signal_strength
+        eff_max_notional = self.max_notional_fraction * corr_mult
         target_notional = min(
-            ref_equity * self.risk_fraction * (rate / stop_dist),
-            ref_equity * self.max_notional_fraction,
+            ref_equity * eff_risk * (rate / stop_dist),
+            ref_equity * eff_max_notional,
         )
         remaining_notional = max(0.0, ref_equity * self.max_total_notional_fraction - self._open_notional())
         return self._round_stake_for_notional(pair, rate, min(target_notional, remaining_notional))
@@ -469,7 +582,7 @@ class RustShortSwing(IStrategy):
             anchor = _parse_swing_anchor(entry_tag, side)
             if anchor is None:
                 return 0.0
-            sized = self._target_entry_size(pair, current_rate, anchor[1], anchor[2], side)
+            sized = self._target_entry_size(pair, current_rate, anchor[1], anchor[2], side, anchor[3])
             if sized is None:
                 return 0.0
             stake, _ = sized
@@ -536,7 +649,7 @@ class RustShortSwing(IStrategy):
             if not self._entry_is_fresh(anchor[0], current_time):
                 return False
 
-            sized = self._target_entry_size(pair, rate, anchor[1], anchor[2], side)
+            sized = self._target_entry_size(pair, rate, anchor[1], anchor[2], side, anchor[3])
             if sized is None:
                 return False
             _, max_allowed_amount = sized
@@ -613,10 +726,11 @@ class RustShortSwing(IStrategy):
                 return None
 
             ref_equity = self._reference_equity()
+            corr_mult = self._corr_scale(side, exclude_pair=trade.pair)
             cur_pair_notional = float(trade.amount) * current_rate
             pair_cap = ref_equity * self.max_notional_fraction * self.pyramid_max_pair_notional_mult
             tgt_add = min(
-                ref_equity * self.risk_fraction * self.pyramid_size_mult * (current_rate / stop_dist),
+                ref_equity * self.risk_fraction * corr_mult * self.pyramid_size_mult * (current_rate / stop_dist),
                 max(0.0, pair_cap - cur_pair_notional),
             )
             rem_total = max(0.0, ref_equity * self.max_total_notional_fraction - self._open_notional())
@@ -670,9 +784,12 @@ class RustShortSwing(IStrategy):
         self, pair: str, trade: Trade, current_time: datetime, current_rate: float,
         current_profit: float, after_fill: bool, **kwargs,
     ) -> float | None:
+        if not after_fill and (
+            self.early_stop_arm_atr <= 0.0 or not self._bar_open_is_fresh(current_time)
+        ):
+            return None
         if (
-            not after_fill
-            or not math.isfinite(current_rate)
+            not math.isfinite(current_rate)
             or current_rate <= 0
             or not math.isclose(trade.leverage, self.research_leverage, rel_tol=1e-9)
         ):
@@ -683,9 +800,32 @@ class RustShortSwing(IStrategy):
             return None
         stop = self._expected_trade_stop(trade, anchor, side)
         entries = getattr(trade, "nr_of_successful_entries", 1)
+        if not after_fill:
+            installed = trade.stop_loss
+            fill_time = trade.date_entry_fill_utc
+            if (
+                entries != 1
+                or not trade.has_open_position
+                or installed is None
+                or not math.isclose(installed, stop, rel_tol=1e-12, abs_tol=1e-12)
+                or fill_time is None
+                or fill_time >= timeframe_to_prev_date(self.timeframe, current_time)
+            ):
+                return None
+            # Freqtrade 在回测中可能传入尚未收盘的高低点。触发只读取上一根已收盘 K 线。
+            row = self._completed_signal_row(pair, current_time)
+            if row is None:
+                return None
+            close = float(row["close"])
+            gain = trade.open_rate - close if trade.is_short else close - trade.open_rate
+            if not math.isfinite(close) or close <= 0 or gain < self.early_stop_arm_atr * anchor[1]:
+                return None
+            stop = _round_stop_price(trade, trade.open_rate)
+            if not (close < stop < installed if trade.is_short else installed < stop < close):
+                return None
         safe = (
             _stop_safe_before_liquidation(stop, trade.liquidation_price, side)
-            if entries > 1 and self.position_adjustment_enable
+            if not after_fill or (entries > 1 and self.position_adjustment_enable)
             else _before_liquidation(trade.open_rate, stop, trade.liquidation_price, side)
         )
         if not safe:
@@ -716,9 +856,16 @@ class RustShortSwing(IStrategy):
             return "swing_stale_fill"
         stop = self._expected_trade_stop(trade, anchor, side)
         entries = getattr(trade, "nr_of_successful_entries", 1)
+        installed = trade.stop_loss
+        early_stop = False
+        if self.early_stop_arm_atr > 0.0 and entries == 1 and installed is not None:
+            entry_stop = _round_stop_price(trade, trade.open_rate)
+            early_stop = math.isclose(installed, entry_stop, rel_tol=1e-12, abs_tol=1e-12)
+            if early_stop:
+                stop = entry_stop
         safe = (
             _stop_safe_before_liquidation(stop, trade.liquidation_price, side)
-            if entries > 1 and self.position_adjustment_enable
+            if early_stop or (entries > 1 and self.position_adjustment_enable)
             else _before_liquidation(trade.open_rate, stop, trade.liquidation_price, side)
         )
         if not safe:
@@ -741,7 +888,6 @@ class RustShortSwing(IStrategy):
             or not math.isclose(trade.stake_amount, realized_margin, rel_tol=tol, abs_tol=tol)
         ):
             return "swing_margin_mismatch"
-        installed = trade.stop_loss
         if installed is None or not math.isclose(installed, stop, rel_tol=1e-12, abs_tol=1e-12):
             return "swing_unprotected"
         return None
@@ -751,25 +897,58 @@ class RustShortSwing(IStrategy):
         if pair not in self.allowed_pairs:
             raise OperationalException(f"Unexpected Short Swing pair {pair}.")
         _validate_candle_dates(dataframe, pair)
-        raw = self._engine.evaluate(dataframe, pair)
-        signals = raw.view(np.dtype(_ShortSwingSignal)).reshape(-1)
-        for field, _ in _ShortSwingSignal._fields_:
-            dataframe[f"rust_{field}"] = signals[field]
+        engine = self._engine
+        raw = engine.evaluate(dataframe, pair)
+        if isinstance(engine, _ShortSwingV4SignalEngine):
+            signals = raw.view(np.dtype(_ShortSwingV4Signal)).reshape(-1)
+            for field, _ in _ShortSwingV4Signal._fields_:
+                dataframe[f"rust_{field}"] = signals[field]
+        else:
+            signals = raw.view(np.dtype(_ShortSwingSignal)).reshape(-1)
+            for field, _ in _ShortSwingSignal._fields_:
+                dataframe[f"rust_{field}"] = signals[field]
+            dataframe["rust_signal_strength"] = 1.0
+        if self.btc_long_momentum_hours:
+            btc_pair = PORTFOLIO_PAIRS[0]
+            btc = dataframe if pair == btc_pair else self.dp.get_pair_dataframe(btc_pair, self.timeframe)
+            if btc.empty:
+                dataframe["btc_long_momentum_ok"] = False
+            else:
+                # 以信号 K 线开盘时间精确匹配 BTC 同周期 K 线。信号收盘后才进入下一根撮合。
+                prices = btc.set_index("date")["close"]
+                close = dataframe["date"].map(prices)
+                earlier_dates = dataframe["date"] - timedelta(hours=self.btc_long_momentum_hours)
+                earlier_close = earlier_dates.map(prices)
+                dataframe["btc_long_momentum_ok"] = (
+                    np.isfinite(close) & np.isfinite(earlier_close) & earlier_close.gt(0) & close.gt(earlier_close)
+                )
         return dataframe
 
     def populate_entry_trend(self, dataframe: DataFrame, metadata: dict) -> DataFrame:
+        include_strength = self.consensus_mode != 0
         for side in ("long", "short"):
             column = f"enter_{side}"
             dataframe[column] = dataframe[f"rust_{column}"]
+            if side == "long" and self.btc_long_momentum_hours:
+                dataframe.loc[~dataframe["btc_long_momentum_ok"], column] = 0
             entered = dataframe[column].eq(1)
             if entered.any():
-                anchors = dataframe.loc[entered, ["date", "rust_atr", "rust_stop_band"]].itertuples(
-                    index=False, name=None
-                )
-                dataframe.loc[entered, "enter_tag"] = [
-                    f"swing_{side}:{int(date.timestamp())}:{float(atr):.17g}:{float(band):.17g}"
-                    for date, atr, band in anchors
-                ]
+                if include_strength:
+                    anchors = dataframe.loc[
+                        entered, ["date", "rust_atr", "rust_stop_band", "rust_signal_strength"]
+                    ].itertuples(index=False, name=None)
+                    dataframe.loc[entered, "enter_tag"] = [
+                        f"swing_{side}:{int(date.timestamp())}:{float(atr):.17g}:{float(band):.17g}:{float(strength):.6g}"
+                        for date, atr, band, strength in anchors
+                    ]
+                else:
+                    anchors = dataframe.loc[entered, ["date", "rust_atr", "rust_stop_band"]].itertuples(
+                        index=False, name=None
+                    )
+                    dataframe.loc[entered, "enter_tag"] = [
+                        f"swing_{side}:{int(date.timestamp())}:{float(atr):.17g}:{float(band):.17g}"
+                        for date, atr, band in anchors
+                    ]
         return dataframe
 
     def populate_exit_trend(self, dataframe: DataFrame, metadata: dict) -> DataFrame:
